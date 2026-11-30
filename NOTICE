@@ -16,6 +16,7 @@ without it that links Apache-2.0 code is distributed under GPL-3.0-or-later
   stela.efi             GPL-2.0-only (contains Linux code)
   stela (CLI)           GPL-3.0-or-later (links Apache-2.0 crates and no
                         GPL-2.0-only code)
+  stambha-engine        GPL-3.0-or-later (hosted engine process)
   stela-gpu-maintenance GPL-2.0-or-later
   Stela.app             GPL-2.0-or-later
   StelaGPU.kext         GPL-2.0-or-later

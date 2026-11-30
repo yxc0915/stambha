@@ -1,13 +1,17 @@
-//! Native code mappings on x86-64 macOS and Linux.
+//! Native code mappings in x86-64 host processes.
+#[cfg_attr(windows, path = "hosted/windows.rs")]
+#[cfg_attr(not(windows), path = "hosted/posix.rs")]
+mod memory;
+
+use crate::Result;
 use crate::execution::native_image::{ExecutableStorage, NativeImage};
-use crate::{Result, error::Io};
 use core::{convert::Infallible, ptr::NonNull};
 use stela_compiler::GuestState;
-use stela_contracts::{refuse, require};
+use stela_contracts::require;
 
 pub fn ensure_supported() -> Result<()> {
     // Every x86-64 CPU implements Stela's integer and SSE2 baseline.
-    // Mac x86-64 and Linux x86-64 both use the required System V C ABI.
+    // Native calls explicitly use the compiler's System V ABI on every host.
     Ok(())
 }
 
@@ -20,50 +24,18 @@ pub struct Mapping {
 impl Mapping {
     pub fn new(bytes: &[u8]) -> Result<Self> {
         require!(!bytes.is_empty(), "cannot map empty native code");
-        // SAFETY: Request fresh anonymous private RW storage. MAP_FAILED is
-        // checked before the pointer is used. Never request executable RW.
-        let pointer = unsafe {
-            libc::mmap(
-                core::ptr::null_mut(),
-                bytes.len(),
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if pointer == libc::MAP_FAILED {
-            return Err(std::io::Error::last_os_error()).io("allocate RW native code");
-        }
-        let Some(pointer) = NonNull::new(pointer.cast::<u8>()) else {
-            // SAFETY: Address zero cannot back a Rust NonNull mapping, even if an OS
-            // were to honor it. Release the successful OS allocation first.
-            unsafe { libc::munmap(pointer, bytes.len()) };
-            return Err(refuse!("OS returned an unusable null native mapping").into());
-        };
         let mapping = Self {
-            pointer,
+            pointer: memory::allocate(bytes.len())?,
             length: bytes.len(),
         };
-        // SAFETY: mmap returned at least length fresh RW bytes, disjoint from
+        // SAFETY: allocate returned at least length fresh RW bytes, disjoint from
         // the input Vec, and this mapping has not escaped.
         unsafe {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), mapping.pointer.as_ptr(), bytes.len());
         }
-        // SAFETY: the whole mapping is initialized. The OS switches it from
-        // RW to RX atomically, and x86 instruction and data caches are
-        // coherent.
-        let result = unsafe {
-            libc::mprotect(
-                mapping.pointer.as_ptr().cast(),
-                mapping.length,
-                libc::PROT_READ | libc::PROT_EXEC,
-            )
-        };
-        if result != 0 {
-            // mapping's Drop releases memory on this error path too.
-            return Err(std::io::Error::last_os_error()).io("protect native code RX");
-        }
+        // SAFETY: this is the full, initialized allocation, still uniquely
+        // owned by mapping. Drop releases it if publication fails.
+        unsafe { memory::protect_executable(mapping.pointer, mapping.length)? };
         Ok(mapping)
     }
 
@@ -136,7 +108,7 @@ impl Mapping {
     }
 
     /// Keep the native result alongside the storage check. Err is a refusal
-    /// before the call; POSIX storage cannot fail.
+    /// before the call; the borrowed RX allocation stays live across it.
     ///
     /// # Safety
     /// The source, native code, ABI, map, requirements and context must be
@@ -240,17 +212,15 @@ impl Mapping {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub fn address(&self) -> usize {
         self.pointer.as_ptr() as usize
     }
 }
 
-// SAFETY: Mapping::new exclusively owns fresh initialized mmap storage,
-// atomically transitioned to RX. Escaped addresses require the unsafe caller to keep this owner. Calls borrow
-// self; no unmap or writable alias can coexist through safe runtime APIs.
-// Host ownership is infallible to keep, so no fallible frame postcheck is
-// invented for this implementation. Guest ABI/PE admission stays at callsite.
+// SAFETY: Mapping::new exclusively owns fresh, initialized OS pages
+// transitioned to RX. Calls borrow self, keeping those pages live and
+// immutable until return. Raw entry users must uphold the same ownership.
 unsafe impl ExecutableStorage for Mapping {
     type Error = Infallible;
     fn entry(&self) -> NonNull<u8> {
@@ -263,7 +233,7 @@ unsafe impl ExecutableStorage for Mapping {
 
 impl Drop for Mapping {
     fn drop(&mut self) {
-        // SAFETY: the mapping is uniquely owned and safe calls borrow `self`; external raw entry users must keep this owner.
-        unsafe { libc::munmap(self.pointer.as_ptr().cast(), self.length) };
+        // SAFETY: this mapping uniquely owns the original allocation.
+        unsafe { memory::release(self.pointer, self.length) };
     }
 }

@@ -67,6 +67,36 @@ build fetches and compiles Linux, Mesa and LLVM sources and takes a long time. I
 command keeps its original name until the rename to `stambha` lands.
 </details>
 
+### Hosted engine for VM managers
+
+Build the standalone Windows x86-64 process with `cargo build --locked --release -p stambha-engine`.
+
+```powershell
+.\target\release\stambha-engine.exe info
+.\target\release\stambha-engine.exe self-test
+```
+
+Each command writes one JSON object to standard output and exits with a nonzero code on error.
+`info` reports the runtime kind `stambha-hosted`, the protocol version and the available capabilities.
+`self-test` translates and executes two blocks from a built-in ARM64 program and reports the register
+result. The check uses no installation media or guest disk.
+
+`boot-plan` prepares a per-VM EDK2 variable store and returns `exe_path`, `args`, `work_dir` and
+`serial_log`. Reims-Go can pass the command fields to its L3 Guest Driver's `host/vm.spawn` API
+and track the QEMU PID directly.
+
+```powershell
+.\target\release\stambha-engine.exe boot-plan --qemu $qemuExe --firmware-code $uefiCode `
+  --firmware-vars $uefiTemplate --vm-dir $vmDir --boot-volume $bootVolume
+```
+
+Use `--usb-image` for a raw Stambha USB image. It uses a temporary overlay by default.
+An explicitly supplied raw NVMe disk via `--disk` keeps guest writes.
+
+The QEMU path runs the existing Stambha EFI engine inside a virtual PC. The native Windows
+self-test exercises the optional direct translation path. Full macOS boot has yet to be
+validated on the hosted runtime, so `info` reports `macos_boot: false`.
+
 ## What's next
 
 - **0.6.2:** Intel graphics, safer installs over flaky networks, many fixes from your logs
