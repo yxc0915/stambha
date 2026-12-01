@@ -126,6 +126,27 @@ impl fmt::Display for AmxModel {
 pub const SINGLE_USER: &str = "--single-user";
 /// Keeps the newest presented frame at one logged address.
 pub const SCANOUT_MIRROR: &str = "--scanout-mirror";
+/// Verify the hosted Reims device through Stela's owned host PCI mappings.
+pub const PROBE_HOSTED_REIMS: &str = "--probe-hosted-reims";
+/// Place the hosted Reims apertures at the supplied ARM physical base.
+pub const HOSTED_REIMS_BASE: &str = "--hosted-reims-base";
+/// Wire hosted Reims completions to an ARM AIC vector.
+pub const HOSTED_REIMS_IRQ: &str = "--hosted-reims-irq";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostedReimsIrq {
+    Auto,
+    Vector(u32),
+}
+
+impl fmt::Display for HostedReimsIrq {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => formatter.write_str("auto"),
+            Self::Vector(vector) => write!(formatter, "{vector}"),
+        }
+    }
+}
 pub const WIFI: &str = "--wifi";
 pub const WIFI_KEY: &str = "--wifi-key";
 pub const WIFI_COUNTRY: &str = "--wifi-country";
@@ -696,6 +717,9 @@ pub struct System {
     pub gpu_strict_families: bool,
     /// Keep Intel's CCS compression on ([`INTEL_CCS`]).
     pub intel_ccs: bool,
+    pub probe_hosted_reims: bool,
+    pub hosted_reims_base: Option<u64>,
+    pub hosted_reims_irq: Option<HostedReimsIrq>,
     /// The NVRAM boot volume the loader chose (`--boot-volume`), naming the
     /// Preboot disk's container and volume group.
     pub boot_volume: Option<BootVolume>,
@@ -976,6 +1000,9 @@ impl Default for System {
             scanout_mirror: false,
             gpu_strict_families: false,
             intel_ccs: false,
+            probe_hosted_reims: false,
+            hosted_reims_base: None,
+            hosted_reims_irq: None,
             boot_command: None,
             upgrade: false,
             recovery: None,
@@ -1586,6 +1613,9 @@ impl fmt::Display for System {
         line.flag(SCANOUT_MIRROR, self.scanout_mirror)?;
         line.flag(GPU_STRICT_FAMILIES, self.gpu_strict_families)?;
         line.flag(INTEL_CCS, self.intel_ccs)?;
+        line.flag(PROBE_HOSTED_REIMS, self.probe_hosted_reims)?;
+        line.value(HOSTED_REIMS_BASE, self.hosted_reims_base.map(Hex))?;
+        line.value(HOSTED_REIMS_IRQ, self.hosted_reims_irq)?;
         line.flag(boot_selection::UPGRADE_OPTION, self.upgrade)?;
         line.flag(
             boot_selection::PAIRED_RECOVERY_OPTION,

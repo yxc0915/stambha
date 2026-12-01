@@ -142,17 +142,19 @@ unsafe fn reserve_with_limit(
             .host
             .checked_add(range.bytes)
             .ok_or(refuse!("canonical guest RAM extent wraps"))?;
-        if range.bytes == 0
-            || !handoff.guest[..handoff.guest_count]
-                .iter()
-                .any(|reservation| {
-                    reservation.physical <= range.host
-                        && reservation
-                            .physical
-                            .checked_add(reservation.bytes)
-                            .is_some_and(|top| end <= top)
-                })
-        {
+        let in_guest = handoff.guest[..handoff.guest_count]
+            .iter()
+            .any(|reservation| {
+                reservation.physical <= range.host
+                    && reservation
+                        .physical
+                        .checked_add(reservation.bytes)
+                        .is_some_and(|top| end <= top)
+            });
+        let is_reims_region = handoff.hosted_reims_region.bytes != 0
+            && range.host == handoff.hosted_reims_region.physical
+            && range.bytes == handoff.hosted_reims_region.bytes;
+        if range.bytes == 0 || !(in_guest || is_reims_region) {
             return Err(refuse!(
                 "canonical guest RAM is outside actual loader ownership"
             ));

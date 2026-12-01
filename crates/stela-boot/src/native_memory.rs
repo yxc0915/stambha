@@ -406,6 +406,15 @@ pub(crate) unsafe fn qualify_reserved_writeback(
     cache::verify_writeback(cpu, physical, bytes, SOURCE.table_offset())
 }
 
+/// Ensure a naturally aligned host range (such as hosted Reims BAR2) has a
+/// Write-Back variable MTRR on the BSP before platform/AP capture.
+///
+/// # Safety
+/// CPL0 on BSP with interrupts disabled and all APs parked.
+pub(crate) unsafe fn ensure_writeback_mtrr(physical: u64, bytes: u64) -> Result<(), MemoryError> {
+    unsafe { cache::ensure_writeback_mtrr(physical, bytes) }
+}
+
 /// Exercise the registered mapping and allocator through the Linux page
 /// catalog and the page source. Called by the mount's host check.
 pub fn verify() -> Result<(), MemoryError> {
