@@ -536,6 +536,7 @@ pub(super) fn table_switch_places(
     table_switch::Places {
         table: Place::new(Anchor::Mirrors, offset_of!(Mirrors, table_switch)),
         contexts: Place::new(Anchor::Control, offset_of!(chain::ChainControl, contexts)),
+        moves: Place::new(Anchor::Control, offset_of!(chain::ChainControl, moves)),
         salts: Place::new(Anchor::Control, offset_of!(chain::ChainControl, salts)),
         contexts_generation: Place::new(
             Anchor::Mirrors,

@@ -15,6 +15,7 @@ struct World {
     register: u64,
     table: Table,
     contexts: [u64; 2],
+    moves: u64,
     salts: [u32; 2],
     contexts_generation: u64,
     closes: [u64; 2],
@@ -48,6 +49,7 @@ fn places(sets: bool, world: &World) -> Places {
     Places {
         table: at(offset_of!(World, table)),
         contexts: at(offset_of!(World, contexts)),
+        moves: at(offset_of!(World, moves)),
         salts: at(offset_of!(World, salts)),
         contexts_generation: at(offset_of!(World, contexts_generation)),
         closes: alloc::vec![
@@ -71,6 +73,7 @@ fn world(sets: bool) -> alloc::boxed::Box<World> {
         register: OLD,
         table: Table::default(),
         contexts: [0x11, UPPER],
+        moves: 0,
         salts: [0x21, 0x22],
         contexts_generation: 9,
         closes: [1, 1],

@@ -477,6 +477,7 @@ fn opt5_table_switch_finds_all_32_entry_slots() {
         register: u64,
         table: Table,
         contexts: [u64; 2],
+        moves: u64,
         salts: [u32; 2],
         contexts_generation: u64,
         translating: u32,
@@ -489,6 +490,7 @@ fn opt5_table_switch_finds_all_32_entry_slots() {
     let places = SwitchPlaces {
         table: at(offset_of!(World, table)),
         contexts: at(offset_of!(World, contexts)),
+        moves: at(offset_of!(World, moves)),
         salts: at(offset_of!(World, salts)),
         contexts_generation: at(offset_of!(World, contexts_generation)),
         closes: vec![],
@@ -507,6 +509,7 @@ fn opt5_table_switch_finds_all_32_entry_slots() {
             register: 0x1000,
             table: Table::default(),
             contexts: [0x11, UPPER],
+            moves: 0,
             salts: [0x21, 0x22],
             contexts_generation: 9,
             translating: 0x100,
@@ -545,6 +548,7 @@ fn opt5_table_switch_finds_all_32_entry_slots() {
             "slot {slot}"
         );
         assert_eq!(world.contexts[0], 0x99 + slot, "slot {slot}");
+        assert_eq!(world.moves, 1, "slot {slot}");
     }
     let _ = (Sets::default(), table_switch::ENTRIES);
 }

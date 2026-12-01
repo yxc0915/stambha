@@ -207,8 +207,9 @@ pub enum Cr3 {
 pub struct Places {
     /// The PE's [`Table`].
     pub table: Place,
-    /// `ChainControl::contexts` and `salts`.
+    /// `ChainControl::contexts`, `moves` and `salts`.
     pub contexts: Place,
+    pub moves: Place,
     pub salts: Place,
     /// The transition table's contexts generation.
     pub contexts_generation: Place,
@@ -361,6 +362,8 @@ pub fn switch_thunk(
     asm.place(Rcx, places.contexts);
     asm.mov_load(Qword, Rax, entry(offset_of!(Entry, lower)));
     asm.mov_store(Qword, Mem::base(Rcx, 0), Rax);
+    asm.place(Rcx, places.moves);
+    asm.alu_imm8(Alu::Add, Qword, Mem::base(Rcx, 0), 1);
     asm.place(Rcx, places.salts);
     asm.mov_load(Dword, Rax, entry(offset_of!(Entry, salt)));
     asm.mov_store(Dword, Mem::base(Rcx, 0), Rax);
