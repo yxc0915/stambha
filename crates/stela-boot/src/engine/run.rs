@@ -2243,6 +2243,7 @@ impl Heartbeat {
             // GEXIT's, SVC's and ERET's.
             let mut transitions =
                 String::from("PES TRANSITIONS genter/engine/gexit/engine/svc/engine/eret/engine");
+            let mut native_ttbr0 = String::from("PES NATIVE_TTBR0 hit/miss");
             // All PEs: why SVC, ERET, GENTER and GEXIT took the engine path.
             let mut transition_misses = [0u64; 36];
             // All PEs: why TTBR0 changes took the engine path.
@@ -2472,6 +2473,13 @@ impl Heartbeat {
                     &before.itlb_sources,
                 );
                 deltas(&mut transitions, pe, &now.transitions, &before.transitions);
+                let ttbr0_hits = now.contexts[1].saturating_sub(before.contexts[1]);
+                let ttbr0_misses = now
+                    .switch_misses
+                    .iter()
+                    .sum::<u64>()
+                    .saturating_sub(before.switch_misses.iter().sum::<u64>());
+                native_ttbr0.push_str(&format!(" {pe}:{ttbr0_hits}/{ttbr0_misses}"));
                 for (total, (now, before)) in transition_misses.iter_mut().zip(
                     now.transition_misses
                         .as_flattened()
@@ -2907,6 +2915,7 @@ impl Heartbeat {
                 engine_barriers: super::speculation::take_issued(),
             };
             output::arguments(format_args!("{}", prediction.line()));
+            output::arguments(format_args!("{native_ttbr0}\n"));
             let [fallthrough, direct, indirect, call, ret] = [0, 1, 2, 3, 4].map(|kind| {
                 branch_misses[kind * 8..kind * 8 + 8]
                     .iter()

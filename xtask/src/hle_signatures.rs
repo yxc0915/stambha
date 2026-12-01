@@ -40,6 +40,16 @@ pub const CANDIDATES: [(Id, &[&str]); 5] = [
         Id::Memmove,
         &[
             "__platform_memmove",
+            "__platform_memmove$VARIANT$Base",
+            "__platform_memcpy",
+            "_platform_memmove",
+            "_memmove",
+            "_memcpy",
+            "_bcopy",
+        ],
+    ),
+    (
+        Id::Bzero,
         &[
             "__platform_bzero",
             "__platform_bzero$VARIANT$Base",
