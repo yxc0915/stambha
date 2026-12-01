@@ -99,7 +99,7 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 12] {
+fn forks() -> [Fork; 17] {
     [
         Fork {
             valid: &["--acpi-hardware"],
@@ -129,6 +129,18 @@ fn forks() -> [Fork; 12] {
             duplicate: None,
         },
         Fork {
+            valid: &["--cpu-balanced"],
+            set: |o, _| o.cpu_balanced = true,
+            bad: &[],
+            duplicate: None,
+        },
+        Fork {
+            valid: &["--panel-backlight"],
+            set: |o, _| o.panel_backlight = true,
+            bad: &[],
+            duplicate: None,
+        },
+        Fork {
             valid: &["--tlbi-keep on", "--tlbi-keep off"],
             set: |o, t| o.tlbi_keep = Some(on(t)),
             bad: &[
@@ -138,6 +150,17 @@ fn forks() -> [Fork; 12] {
                 ("--tlbi-keep 1", Error::TlbiKeep),
             ],
             duplicate: Some(Error::DuplicateTlbiKeep),
+        },
+        Fork {
+            valid: &["--share-aliases on", "--share-aliases off"],
+            set: |o, t| o.share_aliases = Some(on(t)),
+            bad: &[
+                ("--share-aliases", Error::ShareAliases),
+                ("--share-aliases yes", Error::ShareAliases),
+                ("--share-aliases ON", Error::ShareAliases),
+                ("--share-aliases 1", Error::ShareAliases),
+            ],
+            duplicate: Some(Error::DuplicateShareAliases),
         },
         Fork {
             valid: &["--tlbi-verify-check"],
@@ -215,6 +238,26 @@ fn forks() -> [Fork; 12] {
             ],
             duplicate: Some(Error::DuplicatePackPreload),
         },
+        Fork {
+            valid: &["--host-cursor on", "--host-cursor off"],
+            set: |o, t| o.host_cursor = Some(on(t)),
+            bad: &[
+                ("--host-cursor", Error::HostCursor),
+                ("--host-cursor yes", Error::HostCursor),
+                ("--host-cursor ON", Error::HostCursor),
+            ],
+            duplicate: Some(Error::DuplicateHostCursor),
+        },
+        Fork {
+            valid: &["--i915-guc auto", "--i915-guc off", "--i915-guc on"],
+            set: |o, t| o.i915_guc = crate::intel_guc::Setting::parse(&t["--i915-guc ".len()..]),
+            bad: &[
+                ("--i915-guc", Error::I915Guc),
+                ("--i915-guc OFF", Error::I915Guc),
+                ("--i915-guc 0", Error::I915Guc),
+            ],
+            duplicate: Some(Error::DuplicateI915Guc),
+        },
     ]
 }
 
@@ -263,6 +306,9 @@ fn setup_lines_and_the_stick_s_choices_mean_what_they_meant() {
         assert!(!options.core_trial);
         assert!(options.tier2.is_none() && !options.tier2_check && !options.tier2_runs());
         assert!(options.pack_preload.is_none() && !options.pack_preload());
+        assert!(options.host_cursor.is_none() && !options.host_cursor());
+        assert_eq!(options.i915_guc, None);
+        assert_eq!(options.i915_guc(), crate::intel_guc::Setting::Auto);
     }
 }
 

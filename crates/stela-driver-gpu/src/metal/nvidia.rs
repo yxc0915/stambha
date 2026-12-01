@@ -9,7 +9,10 @@ use super::{
     abi::DeviceLocation,
     capabilities::Platform,
     open::{self, Admission, Attachment},
-    vulkan::{DriverId, PhysicalDeviceType, physical::Identity},
+    vulkan::{
+        DriverId, PhysicalDeviceType,
+        physical::{HeapLayout, Identity},
+    },
 };
 use alloc::string::String;
 
@@ -90,6 +93,7 @@ impl Chip {
             linear_row_alignment: LINEAR_ROW_ALIGNMENT,
             linear_offset_alignment: LINEAR_OFFSET_ALIGNMENT,
             sparse_page_bytes: SPARSE_PAGE_BYTES,
+            heaps: HeapLayout::Nested,
         }
     }
 }
@@ -111,7 +115,7 @@ fn admit(
 
 /// NVK as linked into the image, with its driver-internal calls
 /// (`compat/mesa/nir_options.c`, `compat/mesa/submit_thread.c`).
-#[cfg(all(feature = "metal-linked", not(test)))]
+#[cfg(all(feature = "metal-linked", not(test), target_os = "uefi"))]
 pub const DRIVER: super::native::Driver = {
     use super::native::{Driver, Refusals, vk};
     use core::ffi::{c_char, c_void};
@@ -131,6 +135,7 @@ pub const DRIVER: super::native::Driver = {
         ) -> vk::Result;
         fn stela_nvk_forget_failures(queue: vk::Queue) -> u32;
         fn stela_nvk_count_failures(queue: vk::Queue, outstanding: *mut u32);
+        fn stela_nvk_place_in_system_memory();
     }
     Driver {
         get_instance_proc_addr: vk_icdGetInstanceProcAddr,
@@ -144,6 +149,10 @@ pub const DRIVER: super::native::Driver = {
             count: stela_nvk_count_failures,
         }),
         keep_lost: false,
+        // `NVK_DEBUG=gart` for the instances created after it
+        // (`compat/libc/libc.c`).
+        system_memory: Some(stela_nvk_place_in_system_memory),
+        check_first_submission: false,
     }
 };
 

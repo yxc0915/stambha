@@ -4,6 +4,7 @@ use alloc::rc::Rc;
 use core::{any::Any, cell::RefCell, cmp::Reverse, fmt};
 use stela_boot_core::ecam::topology;
 use stela_drivers::bus::dma::mapping::DmaError;
+use stela_drivers::bus::pci::placement;
 use stela_drivers::{
     bus::pci::{
         ConfigEffect, ConfigError, ConfigFailure,
@@ -17,7 +18,7 @@ use stela_drivers::{
         regs::{COMMAND, COMMAND_MASTER},
         requester::{
             ClaimError,
-            containment::{Plan, requester_aliases},
+            containment::{Plan, requester_aliases, stuck_control},
             wait_for_pending_transactions,
         },
     },
@@ -336,6 +337,79 @@ impl<'a> ContainedPci<'a> {
     }
 }
 
+/// What the census read of the memory around one function: see
+/// [`Source::fabric_memory`].
+pub(crate) struct FabricMemory {
+    pub(crate) claimed: Vec<core::ops::Range<u64>>,
+    pub(crate) upstream: Vec<placement::BridgeWindows>,
+    /// The function's own dwords 0x10 through 0x3c at the census.
+    pub(crate) own: placement::Words,
+}
+
+impl Source {
+    /// What the census read of the memory the captured functions decode,
+    /// for placing a BAR of the function at `address` around it: every BAR,
+    /// expansion ROM and bridge window ([`placement::decoded`]) as claims,
+    /// except the windows of the bridges above `address`, which come
+    /// apart, nearest first, as the windows the BAR must lie in. Refused
+    /// with a sentence when the fabric is not parked, or the census left a
+    /// function out or could not read one: what such a function decodes is
+    /// unknown.
+    pub(crate) fn fabric_memory(&self, address: Address) -> Result<FabricMemory, String> {
+        let cohort = self
+            .pci_slots
+            .0
+            .try_borrow()
+            .map_err(|_| String::from("the PCI census is in use"))?;
+        let Cohort::Parked(fabric) = &*cohort else {
+            return Err(String::from("no PCI census was kept"));
+        };
+        if !fabric.left_out.is_empty() {
+            return Err(String::from(
+                "the PCI census left functions out, and what they decode is unknown",
+            ));
+        }
+        let find = |address: Address| {
+            fabric
+                .slots
+                .binary_search_by_key(&address, |slot| slot.address)
+                .map(|index| &fabric.slots[index])
+                .map_err(|_| alloc::format!("{address} is not in the PCI census"))
+        };
+        let own = find(address)?;
+        let mut above = Vec::new();
+        let mut route = own.route;
+        while let topology::Parent::Bridge(bridge) = route {
+            above.push(bridge);
+            route = find(bridge)?.route;
+        }
+        let mut claimed = Vec::new();
+        let mut upstream = Vec::new();
+        for slot in &fabric.slots {
+            let words = slot.words.ok_or_else(|| {
+                alloc::format!("the PCI census could not read {}'s BARs", slot.address)
+            })?;
+            let (claims, windows) = placement::decoded(&words, slot.header.bridge.is_some());
+            claimed.extend(claims);
+            if let Some(windows) = windows
+                && !above.contains(&slot.address)
+            {
+                claimed.extend(windows.ranges());
+            }
+        }
+        for bridge in above {
+            let slot = find(bridge)?;
+            let words = slot.words.expect("every slot's words were read above");
+            upstream.extend(placement::decoded(&words, true).1);
+        }
+        Ok(FabricMemory {
+            claimed,
+            upstream,
+            own: own.words.expect("every slot's words were read above"),
+        })
+    }
+}
+
 /// The parked functions a recheck reads.
 #[derive(Clone, Copy)]
 pub(crate) enum PciScope {
@@ -353,6 +427,9 @@ pub(crate) struct ContainmentError {
     address: Option<Address>,
     cause: Cause,
     effect: ConfigEffect,
+    /// The name of the control register a readback failure names by its
+    /// offset, where the function's plan stops one there ([`Self::named_by`]).
+    control: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -406,6 +483,16 @@ impl fmt::Display for ContainmentError {
                     } => f.write_str(
                         "; its Secondary Bus Reset is set, so the buses below it stay in reset",
                     ),
+                    ConfigFailure::Readback { observed, .. } => match self.control {
+                        Some(name) => {
+                            write!(f, "; that is its {name} register")?;
+                            match stuck_control(name, observed) {
+                                Some(meaning) => write!(f, ": {meaning}"),
+                                None => Ok(()),
+                            }
+                        }
+                        None => Ok(()),
+                    },
                     _ => Ok(()),
                 }
             }
@@ -453,6 +540,7 @@ impl ContainmentError {
             address: Some(address),
             cause: Cause::BridgeAlias,
             effect: ConfigEffect::None,
+            control: None,
         }
     }
 }
@@ -467,6 +555,7 @@ impl From<ClaimError> for ContainmentError {
             address: None,
             cause: Cause::Claim(cause),
             effect,
+            control: None,
         }
     }
 }
@@ -477,6 +566,7 @@ impl From<topology::Error> for ContainmentError {
             address: None,
             cause: Cause::Topology(cause),
             effect: ConfigEffect::None,
+            control: None,
         }
     }
 }
@@ -494,6 +584,20 @@ impl From<ConfigError> for ContainmentError {
 }
 
 impl ContainmentError {
+    /// Names the control register a readback failure names by its offset,
+    /// where `plan` stops one there: an extended capability's control sits
+    /// at an offset of the function's own, such as `0x2b6`.
+    fn named_by(mut self, plan: &Plan) -> Self {
+        if let Cause::Claim(ClaimError::Config(ConfigError {
+            reason: ConfigFailure::Readback { offset, .. },
+            ..
+        })) = self.cause
+        {
+            self.control = plan.control_name(offset);
+        }
+        self
+    }
+
     fn at(mut self, address: Address) -> Self {
         self.address = Some(address);
         self
@@ -537,6 +641,10 @@ struct Slot {
     route: topology::Parent,
     /// A bridge stopped, sealed and refused alone (`Cause::BridgeBuses`).
     misconfigured: Option<census::Misconfigured>,
+    /// Dwords 0x10 through 0x3c as the census read them, before any
+    /// driver: where its BARs, windows and ROM decode
+    /// ([`Source::fabric_memory`]). None where a read failed.
+    words: Option<placement::Words>,
     forwarding: Option<Forwarding>,
     /// The writes a bus reset admits through this parked function's
     /// custody: its state saved before the reset, each written back once.
@@ -715,6 +823,7 @@ impl Fabric {
                     address: Some(address),
                     cause: Cause::BridgeForwarding,
                     effect: ConfigEffect::None,
+                    control: None,
                 })?
                 .check()
                 .map_err(|error| error.at(address))?;
@@ -875,6 +984,7 @@ struct Input {
     /// dword as found, the topology sees no forwarding, and containment
     /// refuses it alone once it is stopped.
     misconfigured: Option<census::Misconfigured>,
+    words: Option<placement::Words>,
 }
 
 enum Observed {
@@ -993,6 +1103,18 @@ impl Input {
         let (window, span) = reader
             .geometry
             .function(address, reader.source.platform.wire().roots())?;
+        // Read only, and kept only to place a BAR the firmware left at zero
+        // around them: a failed read keeps nothing and refuses no function.
+        let mut words: placement::Words = [0; 12];
+        let words = words
+            .iter_mut()
+            .zip((0x10u16..).step_by(4))
+            .try_for_each(|(word, offset)| {
+                *word = reader.read32(address, offset)?;
+                Ok::<_, Error>(())
+            })
+            .ok()
+            .map(|()| words);
         Ok(Observed::Function(Self {
             address,
             window,
@@ -1005,6 +1127,7 @@ impl Input {
             },
             plan: Rc::new(plan),
             misconfigured,
+            words,
         }))
     }
 }
@@ -1566,6 +1689,7 @@ impl Source {
                                 reason,
                             },
                             effect: ConfigEffect::None,
+                            control: None,
                         },
                         parked,
                     )),
@@ -1582,6 +1706,7 @@ impl Source {
                 Ok(parked) => fabric.slots[index].configuration = Some(parked),
                 Err(mut refusal) if refusal.error.per_function() => {
                     refusal.error.address = Some(address);
+                    refusal.error = refusal.error.named_by(&plan);
                     let error = refusal.error;
                     // Reported once here: the slot keeps the refusal, and
                     // every later claim of it, or of a function below a
@@ -1752,6 +1877,7 @@ impl Source {
             ancestor,
             route,
             misconfigured: input.misconfigured,
+            words: input.words,
             forwarding: None,
             restore,
         })
@@ -1822,6 +1948,7 @@ impl Source {
                     address: None,
                     cause: Cause::Claim(cause),
                     effect,
+                    control: None,
                 },
                 config,
                 plan,
@@ -1835,6 +1962,7 @@ impl Source {
                     address: None,
                     cause: Cause::Claim(ClaimError::Mapping(error)),
                     effect,
+                    control: None,
                 },
                 original,
             )

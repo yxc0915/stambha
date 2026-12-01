@@ -236,11 +236,42 @@ const DRM_UNITS: &[UnitSpec] = &[
         module: "backlight",
         file: "drivers/video/backlight/backlight",
     },
+    // TTM's units that declare its module's parameters (`ttm.pages_limit`,
+    // `ttm.dma32_pages_limit`, `ttm.page_pool_size`), so the command line
+    // sets them as it does in Linux, where TTM is the module `ttm`.
+    UnitSpec {
+        scope: stela_c_build::linux_capture::Scope {
+            slice: "gpu",
+            group: "ttm",
+            group_ordinal: 12,
+            unit_ordinal: 1,
+            global_ordinal: 12,
+        },
+        source: "drivers/gpu/drm/ttm/ttm_tt",
+        module: "ttm",
+        file: "drivers/gpu/drm/ttm/ttm",
+    },
+    UnitSpec {
+        scope: stela_c_build::linux_capture::Scope {
+            slice: "gpu",
+            group: "ttm",
+            group_ordinal: 12,
+            unit_ordinal: 2,
+            global_ordinal: 13,
+        },
+        source: "drivers/gpu/drm/ttm/ttm_pool",
+        module: "ttm",
+        file: "drivers/gpu/drm/ttm/ttm",
+    },
 ];
 
 /// The captured units that define `pr_fmt` themselves.
 #[cfg(feature = "linux-drm")]
-const PREFIXED: [&str; 2] = ["drivers/hwmon/hwmon", "drivers/video/backlight/backlight"];
+const PREFIXED: [&str; 3] = [
+    "drivers/hwmon/hwmon",
+    "drivers/video/backlight/backlight",
+    "drivers/gpu/drm/ttm/ttm_tt",
+];
 
 /// Reviewed common-first/DRM-next prefix, used again by the final class image.
 #[cfg(feature = "linux-drm")]
@@ -284,7 +315,10 @@ impl Linux {
                 .iter()
                 .map(|source| PathBuf::from(format!("{LINUX}/{source}.c"))),
         );
-        let hosted_upstream = upstream[..4].to_vec();
+        // The hosted tests' units: the first four, and DRM's cache line
+        // write-back, which the image builds with DRM's core.
+        let mut hosted_upstream = upstream[..4].to_vec();
+        hosted_upstream.push(PathBuf::from(format!("{DRM}/drm_cache.c")));
         let mut build = stela_c_build::native::configure();
         environment.apply(&mut build, None, &[], None);
         #[cfg(feature = "linux-drm")]
@@ -384,10 +418,17 @@ impl Linux {
             build.objects(descriptors);
             build.objects(captured.iter().skip(shared_count).map(Captured::object));
         }
+        let mut drm_kernel = kernel.clone();
+        #[cfg(feature = "linux-drm")]
+        {
+            let backlight_control = PathBuf::from("src/compat/linux/drm/backlight_control.c");
+            println!("cargo:rerun-if-changed={}", backlight_control.display());
+            drm_kernel.push(backlight_control);
+        }
         let _class_archive = linux_archive(
             &build,
             "stela-linux-drm",
-            &kernel,
+            &drm_kernel,
             &upstream,
             Path::new(COMPAT),
         );
@@ -435,6 +476,7 @@ impl Linux {
         for (name, source) in [
             ("linux_drm_mm", "drm_mm_test.c"),
             ("linux_drm_vma", "drm_vma_test.c"),
+            ("linux_drm_cache", "drm_cache_test.c"),
         ] {
             tests.add(
                 &build,

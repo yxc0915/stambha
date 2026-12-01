@@ -34,6 +34,8 @@ mod companion;
 #[cfg(feature = "native-acpi")]
 pub mod d3cold;
 #[cfg(feature = "native-acpi")]
+pub mod gpu_methods;
+#[cfg(feature = "native-acpi")]
 mod i2c;
 #[cfg(feature = "native-acpi")]
 mod power;
@@ -245,6 +247,13 @@ pub enum PlatformError {
         bytes: u64,
         error: ServiceError,
     },
+    /// A memory BAR the firmware left at zero that was not placed, or
+    /// whose placement did not take, and why.
+    Unplaced {
+        index: u8,
+        bytes: u64,
+        why: String,
+    },
     I2c(crate::bus::i2c::Error),
     Lpss(crate::bus::lpss::Error),
     LpssAttach(crate::bus::lpss::AttachError),
@@ -287,8 +296,8 @@ impl fmt::Display for PlatformError {
             Self::Refused(why) => f.write_str(why),
             Self::Ps2(error) => error.fmt(f),
             Self::Native(error) => error.fmt(f),
-            // Stambha assigns no PCI BARs: one the firmware left at 0 stays
-            // unmapped where Linux would assign it.
+            // Only an input controller's driver has a BAR the firmware left
+            // at 0 placed (`Unplaced`); any other stays unmapped.
             Self::PciBar {
                 index,
                 base: 0,
@@ -296,8 +305,7 @@ impl fmt::Display for PlatformError {
                 error,
             } => write!(
                 f,
-                "BAR{index} ({bytes:#x} bytes) left unassigned by the firmware, and Stambha \
-                 assigns none yet: {error}"
+                "BAR{index} ({bytes:#x} bytes) left unassigned by the firmware: {error}"
             ),
             Self::PciBar {
                 index,
@@ -305,6 +313,11 @@ impl fmt::Display for PlatformError {
                 bytes,
                 error,
             } => write!(f, "BAR{index} at {base:#x} ({bytes:#x} bytes): {error}"),
+            Self::Unplaced { index, bytes, why } => write!(
+                f,
+                "BAR{index} ({bytes:#x} bytes) left unassigned by the firmware and not placed: \
+                 {why}"
+            ),
             Self::I2c(error) => write!(f, "I2C controller: {error:?}"),
             Self::Lpss(error) => write!(f, "LPSS: {error:?}"),
             Self::LpssAttach(error) => write!(f, "LPSS I2C attach: {error:?}"),
@@ -462,13 +475,35 @@ impl Adapter {
 
 impl Link for Adapter {
     /// The driver's own state line, where it keeps one: the RTL8168
-    /// family's registers, and an RTL8852CE station's progress (M3 spec
-    /// S14.6), which names no address.
+    /// family's registers, an Intel PCH MAC's PHY, MAC, ring and frame
+    /// counts, and an RTL8852CE station's progress (M3 spec S14.6), none
+    /// naming an address. The PCH line was written but never reached here,
+    /// so an I219 whose DHCP went unanswered logged no state at all.
     fn diagnostic(&mut self) -> Option<String> {
         match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.diagnostic(),
             Self::Realtek(device) => device.diagnostic(),
+            Self::Pch(device) => device.diagnostic(),
+            Self::UsbVendor(device) => device.diagnostic(),
             Self::Rtw89Wifi(device) => device.diagnostic(),
             _ => None,
+        }
+    }
+    /// The wired adapters whose drivers write their station address: the
+    /// RTL8168 family's and the AX88179/178A's.
+    fn adopts_station(&self) -> bool {
+        match self {
+            Self::Realtek(device) => device.adopts_station(),
+            Self::UsbVendor(device) => device.adopts_station(),
+            _ => false,
+        }
+    }
+    fn adopt_station(&mut self, mac: Mac) -> bool {
+        match self {
+            Self::Realtek(device) => device.adopt_station(mac),
+            Self::UsbVendor(device) => device.adopt_station(mac),
+            _ => false,
         }
     }
     /// A Wi-Fi radio's connection keeper's slowest step, for a host
@@ -870,35 +905,88 @@ fn unsupported(class: [u8; 3]) -> Option<&'static str> {
     }
 }
 
-/// A PCI-to-ISA bridge as the scan read it, without a write. Intel's display
-/// code finds the PCH by the bridge's IDs (`intel_pch.c`).
+/// A port above a function, as the scan read it without a write: its
+/// address and its first 256 bytes of configuration, which hold its PCI
+/// Express link's speeds and width.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct IsaBridge {
+pub struct UpstreamPort {
+    pub address: Address,
+    pub config: [u32; 64],
+}
+
+impl UpstreamPort {
+    /// `function`'s first 256 bytes, when each reads.
+    fn read<C: crate::bus::pci::ConfigSpace>(
+        function: &mut crate::bus::pci::Function<C>,
+    ) -> Option<Self> {
+        let config = function.config();
+        let mut words = [0; 64];
+        for (offset, word) in (0..).step_by(4).zip(&mut words) {
+            *word = config.read32(offset).ok()?;
+        }
+        Some(Self {
+            address: function.address,
+            config: words,
+        })
+    }
+}
+
+/// The ports above each display controller ([`Devices::gpu_ports`]).
+pub type GpuPorts = Vec<(Address, Vec<UpstreamPort>)>;
+
+/// A chipset function as the scan read it, without a write, which no driver
+/// here takes but a GPU's kernel driver reads: a PCI-to-ISA bridge, whose
+/// IDs name the PCH to Intel's display code (`intel_pch.c`), or, in an image
+/// with i915, a function of the host bridge's device (bus 0, device 0 of
+/// segment 0), whose configuration i915 reads (`i915_gmch.c` MCHBAR) and the
+/// stolen memory's registers are in (`early-quirks.c`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChipsetFunction {
     pub identity: crate::bus::pci::Identity,
     pub revision: u8,
     pub subsystem_vendor: u16,
     pub subsystem_device: u16,
+    /// A host bridge function's configuration as the scan read it.
+    pub configuration: Option<[u8; 256]>,
 }
 
-impl IsaBridge {
-    /// `function`'s, when its class is a PCI-to-ISA bridge's and its
-    /// revision and subsystem IDs read.
+impl ChipsetFunction {
+    /// `function`'s, when it is a PCI-to-ISA bridge or, in an image with
+    /// i915, a bridge, memory controller or system peripheral function of
+    /// the host bridge's device, and what it needs reads. An image without
+    /// i915 reads no more of the host bridge than the scan does.
     fn read<C: crate::bus::pci::ConfigSpace>(
         function: &mut crate::bus::pci::Function<C>,
     ) -> Option<Self> {
         use crate::bus::pci::regs;
-        if function.class[..2] != [0x06, 0x01] {
+        let address = function.address;
+        let isa = function.class[..2] == [0x06, 0x01];
+        let host = cfg!(feature = "i915-port")
+            && !isa
+            && (address.segment, address.bus, address.device) == (0, 0, 0)
+            && matches!(function.class[0], 0x05 | 0x06 | 0x08);
+        if !isa && !host {
             return None;
         }
         let identity = function.identity();
         let config = function.config();
         let revision = config.read8(regs::CLASS_REVISION).ok()?;
         let subsystem = config.read32(regs::SUBSYSTEM_VENDOR_ID).ok()?;
+        let configuration = if host {
+            let mut bytes = [0; 256];
+            for (offset, word) in (0u16..).step_by(4).zip(bytes.as_chunks_mut::<4>().0) {
+                *word = config.read32(offset).ok()?.to_le_bytes();
+            }
+            Some(bytes)
+        } else {
+            None
+        };
         Some(Self {
             identity,
             revision,
             subsystem_vendor: subsystem as u16,
             subsystem_device: (subsystem >> 16) as u16,
+            configuration,
         })
     }
 }
@@ -917,9 +1005,19 @@ pub struct Devices {
     /// Linux's `acpi_pci_find_companion` finds it ([`native::companion`]):
     /// a GPU's kernel driver reads its firmware's methods there.
     pub gpu_companions: Vec<(Address, String)>,
-    /// PCI-to-ISA bridges as their configuration reads, which no driver
-    /// here takes: a GPU's kernel driver names the chipset by them.
-    pub isa_bridges: Vec<IsaBridge>,
+    /// PCI-to-ISA bridges and the host bridge's functions as their
+    /// configuration reads, which no driver here takes: a GPU's kernel
+    /// driver names the chipset by them and reads the host bridge.
+    pub chipset: Vec<ChipsetFunction>,
+    /// The ports between each display controller and its root complex,
+    /// nearest first ([`native::ports_above`]): a GPU's kernel driver reads
+    /// the link its slot gives it from them, as amdgpu does on Linux.
+    pub gpu_ports: GpuPorts,
+    /// A hybrid laptop's discrete GPU video BIOS, read through `ATRM` from
+    /// the first display function's ACPI companion that has it, as amdgpu
+    /// reads it (`gpu_methods::atrm`).
+    #[cfg(feature = "native-acpi")]
+    pub atrm: Option<gpu_methods::Atrm>,
     /// Host keyboards and pointers: virtio-input devices, USB HID devices
     /// behind xHCI controllers, and the i8042 ports the ACPI namespace
     /// lists, each polled through [`InputDevice::poll`].
@@ -1319,6 +1417,8 @@ impl Devices {
         self.audio.extend(found.audio);
         self.bluetooth_bootloaders.extend(found.bootloaders);
         for mut device in found.bluetooth {
+            // Named, so its firmware load is not the last device's time.
+            crate::working("USB Bluetooth firmware");
             // The kept result owns its evidence/errors;
             // no catalog borrow or firmware bytes escape.
             let _ = device
@@ -1563,6 +1663,7 @@ struct WifiInputs<'a> {
 unsafe fn intel_wifi(
     services: &dyn NativeServices,
     address: Address,
+    device: u16,
     completion: Option<crate::bus::irq::MsiMessage>,
     wifi: &WifiInputs<'_>,
     regulatory: &Option<
@@ -1595,6 +1696,7 @@ unsafe fn intel_wifi(
                 companion,
                 firmware,
                 observations,
+                net::wifi::intel::identity::cnvi_bring_up(device),
             )
         };
         let inputs = net::wifi::intel::link::Inputs {
@@ -1618,6 +1720,7 @@ unsafe fn intel_wifi(
         let _ = (
             services,
             address,
+            device,
             completion,
             clock,
             observations,
@@ -1996,6 +2099,8 @@ pub unsafe fn probe_observed(
     let mut usb4_hosts = Vec::new();
     // Each PCI bridge and its secondary bus, for ACPI companion lookups.
     let mut bridges = Vec::new();
+    // And each one's configuration, for the GPUs below it.
+    let mut ports = Vec::new();
     // i801 SMBus hosts, attached under ACPI arbitration once the embedded
     // controller is.
     #[cfg(feature = "native-acpi")]
@@ -2082,7 +2187,7 @@ pub unsafe fn probe_observed(
             if function.class[0] == 0x02 {
                 devices.network_functions.push(function.identity());
             }
-            devices.isa_bridges.extend(IsaBridge::read(&mut function));
+            devices.chipset.extend(ChipsetFunction::read(&mut function));
             // A network adapter joins the links, or its failure is recorded.
             macro_rules! attach_link {
                 ($attached:expr, $variant:path) => {{
@@ -2114,6 +2219,7 @@ pub unsafe fn probe_observed(
                         aspm: crate::bus::pci::aspm_control(&function)?,
                     })
                 })();
+                ports.extend(UpstreamPort::read(&mut function));
                 match checked {
                     Ok(bridge) => bridges.push(bridge),
                     Err(error) => {
@@ -2631,8 +2737,19 @@ pub unsafe fn probe_observed(
         }
     }
     attach_usb4_hosts(usb4_hosts, services, &bridges, handoff, &mut devices);
+    devices.gpu_ports = devices
+        .gpus
+        .iter()
+        .map(|gpu| {
+            (
+                gpu.address,
+                native::ports_above(&bridges, &ports, gpu.address),
+            )
+        })
+        .collect();
     // Each display controller's companion, once every bridge above it is
-    // known.
+    // known, found once: GSP-RM's ACPI data and AMD's graphics methods are
+    // read on it, ATRM here.
     #[cfg(feature = "native-acpi")]
     if let Some(session) = services.and_then(NativeServices::acpi) {
         devices.gpu_companions = devices
@@ -2643,6 +2760,10 @@ pub unsafe fn probe_observed(
                 Some((gpu.address, companion.path().ok()?))
             })
             .collect();
+        // ATRM's image serves amdgpu alone: an image without it asks none.
+        if cfg!(feature = "amdgpu-port") {
+            devices.atrm = gpu_methods::atrm(session, &devices.gpus, &devices.gpu_companions);
+        }
     }
     attach_broadcom_bluetooth(
         broadcom_bluetooth,
@@ -2655,14 +2776,18 @@ pub unsafe fn probe_observed(
     // After every USB host left firmware, as Linux's i8042 probe runs after
     // its PCI fixups.
     #[cfg(feature = "native-acpi")]
-    attach_platform(
-        services,
-        smbus_functions,
-        &bridges,
-        firmware,
-        handoff,
-        &mut devices,
-    );
+    {
+        // Named, so its time is not the last controller's.
+        crate::working("ACPI platform devices");
+        attach_platform(
+            services,
+            smbus_functions,
+            &bridges,
+            firmware,
+            handoff,
+            &mut devices,
+        );
+    }
     devices.settle_usb(dma);
     devices
 }
@@ -2923,6 +3048,7 @@ unsafe fn attach_native(
                 intel_wifi(
                     services,
                     address,
+                    function.device,
                     inputs.handoff.completion,
                     wifi,
                     &devices.regulatory,
@@ -4085,11 +4211,12 @@ mod tests {
         let mut ecam = alloc::vec![u32::MAX; (1 << 20) / 4];
         // 00:00.0 a multi-function NVIDIA display controller, 00:00.1 its
         // HD Audio function, whose identity the HD Audio driver admits,
-        // 00:00.2 a PCI-to-ISA bridge.
+        // 00:00.2 a PCI-to-ISA bridge, 00:00.3 a host bridge function.
         for (function, id, class, header) in [
             (0, 0x10de_2c02u32, 0x0300_0000u32, 0x0080_0000u32),
             (1, 0x10de_22e9, 0x0403_0000, 0x0080_0000),
             (2, 0x8086_5182, 0x0601_0001, 0x0080_0000),
+            (3, 0x8086_3e30, 0x0600_0000, 0x0080_0000),
         ] {
             let start = function * 4096 / 4;
             let page = &mut ecam[start..start + 4096 / 4];
@@ -4099,6 +4226,8 @@ mod tests {
             page[3] = header;
             page[11] = 0x22e7_17aa;
         }
+        // The host bridge's MCHBAR, which i915 reads from the scan's copy.
+        ecam[3 * 4096 / 4 + 0x48 / 4] = 0xfed1_0001;
         let window = EcamWindow {
             base: ecam.as_mut_ptr() as u64,
             segment: 0,
@@ -4140,8 +4269,12 @@ mod tests {
         assert!(services.preparations.borrow().is_empty());
         assert!(services.requests.borrow().is_empty());
         assert_eq!(
-            devices.isa_bridges,
-            [IsaBridge {
+            devices.chipset.len(),
+            if cfg!(feature = "i915-port") { 2 } else { 1 }
+        );
+        assert_eq!(
+            devices.chipset[0],
+            ChipsetFunction {
                 identity: crate::bus::pci::Identity {
                     address: Address {
                         function: 2,
@@ -4154,8 +4287,22 @@ mod tests {
                 revision: 0x01,
                 subsystem_vendor: 0x17aa,
                 subsystem_device: 0x22e7,
-            }]
+                configuration: None,
+            }
         );
+        // With i915, the host bridge function, with its configuration as
+        // read.
+        if cfg!(feature = "i915-port") {
+            let host = devices.chipset[1];
+            assert_eq!(host.identity.address.function, 3);
+            assert_eq!(
+                (host.identity.vendor, host.identity.device),
+                (0x8086, 0x3e30)
+            );
+            let configuration = host.configuration.unwrap();
+            assert_eq!(configuration[..4], [0x86, 0x80, 0x30, 0x3e]);
+            assert_eq!(configuration[0x48..0x4c], [0x01, 0x00, 0xd1, 0xfe]);
+        }
         assert!(devices.failures.iter().all(|(at, _)| *at != audio));
         assert!(
             devices
@@ -4414,6 +4561,7 @@ mod tests {
             intel_wifi(
                 &services,
                 address,
+                0x2723,
                 None,
                 &WifiInputs {
                     clock: handoff.clock,
@@ -5031,8 +5179,17 @@ mod tests {
         );
         assert_eq!(
             format!("{}", bar(0)),
-            "BAR0 (0x1000 bytes) left unassigned by the firmware, and Stambha assigns none yet: \
-             outside"
+            "BAR0 (0x1000 bytes) left unassigned by the firmware: outside"
+        );
+        let unplaced = PlatformError::Unplaced {
+            index: 0,
+            bytes: 0x1000,
+            why: String::from("no free 0x1000-byte span is left"),
+        };
+        assert_eq!(
+            format!("{unplaced}"),
+            "BAR0 (0x1000 bytes) left unassigned by the firmware and not placed: no free \
+             0x1000-byte span is left"
         );
     }
 }

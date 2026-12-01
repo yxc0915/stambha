@@ -328,6 +328,15 @@ struct Buffer {
     allocation: Chunk,
     device_owned: bool,
 }
+/// Test hook: the boot of a model of another device, as PR #48's CNVi
+/// bring-up's.
+#[cfg(test)]
+impl<Q: BootIo> RomBoot<'_, Q> {
+    pub(crate) fn assume_cnvi_bring_up(&mut self) {
+        self.profile = self.profile.clone().assume_cnvi_bring_up();
+    }
+}
+
 /// One firmware/reset epoch, keeping CSR owner, native pins, CPU views
 /// and isolated device DMA mappings. Polling mode never unmasks IRQ sources.
 /// Dropping an active/uncertain epoch quarantines the BAR/requester too.

@@ -277,6 +277,18 @@ impl Laptop {
     }
 }
 
+/// Composes the frames of a laptop panel that an integrated GPU drives on
+/// the discrete GPU that serves Metal (`--hybrid-scanout on|off`), as
+/// Linux's PRIME render offload does on a laptop without a display mux:
+/// the discrete GPU's Metal service imports the integrated GPU's three
+/// scanout buffers, composes each frame into the hidden one and the
+/// integrated GPU flips it on its vblank, where the CPU copied each frame's
+/// rows. On amdgpu the buffers are made in system memory (GTT), which
+/// another GPU can import. Off by default until proven on hardware: a
+/// hand-written opt-in setup never writes, so the options revision stays
+/// 13.
+pub const HYBRID_SCANOUT: &str = "--hybrid-scanout";
+
 /// The thermal policy an ASUS laptop's firmware is set to before macOS
 /// starts (`--asus-mode performance|turbo|silent|off`), as Linux's
 /// asus-wmi sets `throttle_thermal_policy`: a hand-written option setup
@@ -333,6 +345,33 @@ impl AsusMode {
 /// writes, so the options revision stays 13; without it the link keeps
 /// what the firmware set.
 pub const GPU_ASPM: &str = "--gpu-aspm";
+
+/// Keeps a GPU without multisampled storage images (Intel's, under ANV)
+/// out of Metal's Apple4 family, as before test 6
+/// (`--gpu-strict-families`). Without it such a GPU claims Apple4 and
+/// refuses its multisampled framebuffer reads one pipeline at a time. A
+/// hand-written opt-in setup never writes, so the options revision stays
+/// 13.
+pub const GPU_STRICT_FAMILIES: &str = "--gpu-strict-families";
+
+/// Keeps Gen12's CCS aux compression on for Intel GPUs under ANV
+/// (`--intel-ccs`). Without it ANV runs with `INTEL_DEBUG=noccs`, as RADV
+/// runs without DCC: with CCS on, Iris Xe GPUs drew garbled UI and hung in
+/// 10 s context resets, and with it off a Latitude 5340 ran clean (found by
+/// rqffael, stambha issue #35). A hand-written opt-in setup never writes, so
+/// the options revision stays 13.
+pub const INTEL_CCS: &str = "--intel-ccs";
+
+/// The boot log's line of what [`INTEL_CCS`] chose.
+pub const fn intel_ccs_line(on: bool) -> &'static str {
+    if on {
+        "GPU INTEL CCS on (--intel-ccs): ANV keeps Gen12's CCS aux compression"
+    } else {
+        "GPU INTEL CCS off: ANV runs with INTEL_DEBUG=noccs, as RADV runs without DCC, where \
+         CCS on Iris Xe drew garbled UI and hung in 10 s context resets (found by rqffael, \
+         stambha issue #35); --intel-ccs on the startup choice's line keeps it on"
+    }
+}
 
 /// `--gpu-aspm`'s value.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -393,11 +432,27 @@ pub const KEEP_RUNNING_ON_PANIC: &str = "--keep-running-on-panic";
 /// 13; it stays off by default until a boot has proven it.
 pub const TLBI_KEEP: &str = "--tlbi-keep";
 
+/// Whether i915 starts an Intel GPU with its GuC (`--i915-guc auto|off|on`,
+/// auto unless given): `off` starts i915 with `i915.enable_guc=0`
+/// (execlists); `on` runs GuC submission unless the earlier boot recorded
+/// this GPU's GuC failing, when it starts without it; `auto`, in test 4, is
+/// `on` on every platform, the record still followed ([`crate::intel_guc`]). A hand-written override for debugging that setup
+/// never writes, so the options revision stays 13.
+pub const I915_GUC: &str = "--i915-guc";
+
 /// With `--tlbi-keep on`, also walk every entry verification keeps in full
 /// and drop it, counted as a mismatch, where the walk differs
 /// (`--tlbi-verify-check`): a debug safety mode, hand-written like
 /// `--acpi-hardware`, so the options revision stays 13.
 pub const TLBI_VERIFY_CHECK: &str = "--tlbi-verify-check";
+
+/// Compile system-mode blocks position independent and run one copy of a
+/// block at every virtual address its physical code is mapped at, instead
+/// of a copy per address (`--share-aliases on|off`, off unless given): the
+/// shared cache at two slides, each process's own mapping of a binary. A
+/// hand-written opt-in setup never writes, so the options revision stays
+/// 13; it stays off by default until a boot has proven it.
+pub const SHARE_ALIASES: &str = "--share-aliases";
 
 /// A read-only bring-up boot (`--core-trial`): runs a prepared `--bundle`
 /// from the USB on an explicit `--native-cores` count, its disks backed by
@@ -428,6 +483,15 @@ pub const TIER2_CHECK: &str = "--tier2-check";
 /// lookups ask for them, as before. A hand-written opt-in setup never
 /// writes, so the options revision stays 13.
 pub const PACK_PRELOAD: &str = "--pack-preload";
+
+/// Shows the guest's pointer where the host's is, at the display's rate
+/// (`--host-cursor on|off`, off unless given): a mouse's motion is
+/// accelerated on the host into the guest's absolute pointer, and the
+/// display moves the pointer's layer at each vblank, whatever macOS's own
+/// frame rate (`stela_soc::dcp::host_cursor`). Not with `--trackpad`,
+/// whose touch frames move the guest's pointer itself. A hand-written
+/// opt-in setup never writes, so the options revision stays 13.
+pub const HOST_CURSOR: &str = "--host-cursor";
 
 /// Cables an emulated Magic Trackpad 2 fed by the host's precision
 /// touchpads (`--trackpad mt2|builtin`): a hand-written opt-in, in a
@@ -627,6 +691,11 @@ pub struct System {
     /// Keep the newest presented frame in host memory for a debugger to read:
     /// a passed-through GPU's picture otherwise leaves only through its port.
     pub scanout_mirror: bool,
+    /// Keep a GPU without multisampled storage images out of Apple4
+    /// ([`GPU_STRICT_FAMILIES`]).
+    pub gpu_strict_families: bool,
+    /// Keep Intel's CCS compression on ([`INTEL_CCS`]).
+    pub intel_ccs: bool,
     /// The NVRAM boot volume the loader chose (`--boot-volume`), naming the
     /// Preboot disk's container and volume group.
     pub boot_volume: Option<BootVolume>,
@@ -767,9 +836,15 @@ pub struct System {
     /// [`TLBI_KEEP`]'s value, unset where the line has none
     /// ([`Self::tlbi_keep`]).
     pub tlbi_keep: Option<bool>,
+    /// [`I915_GUC`]'s value, unset where the line has none
+    /// ([`Self::i915_guc`]).
+    pub i915_guc: Option<crate::intel_guc::Setting>,
     /// Walk every entry a kept context's verification keeps in full as
     /// well ([`TLBI_VERIFY_CHECK`]).
     pub tlbi_verify_check: bool,
+    /// [`SHARE_ALIASES`]'s value, unset where the line has none
+    /// ([`Self::share_aliases`]).
+    pub share_aliases: Option<bool>,
     /// A read-only bring-up boot ([`CORE_TRIAL`]).
     pub core_trial: bool,
     /// Run tier 2 ([`TIER2`]): `Some(true)` for `on`, `Some(false)` for
@@ -780,9 +855,15 @@ pub struct System {
     /// Preload the translation pack in the background ([`PACK_PRELOAD`]):
     /// `None` unless given, which does not preload ([`Self::pack_preload`]).
     pub pack_preload: Option<bool>,
+    /// Show the pointer at the host's position ([`HOST_CURSOR`]): `None`
+    /// unless given, which leaves it off ([`Self::host_cursor`]).
+    pub host_cursor: Option<bool>,
     /// Whether a laptop takes its laptop features unasked ([`LAPTOP`]);
     /// [`Laptop::Auto`] unless given ([`Self::laptop`]).
     pub laptop: Option<Laptop>,
+    /// Whether the discrete GPU composes an integrated GPU's panel
+    /// ([`HYBRID_SCANOUT`]); off unless given ([`Self::hybrid_scanout`]).
+    pub hybrid_scanout: Option<bool>,
     /// The ASUS thermal policy set before macOS starts ([`ASUS_MODE`]);
     /// [`AsusMode::Performance`] unless given ([`Self::asus_mode`]).
     pub asus_mode: Option<AsusMode>,
@@ -797,6 +878,17 @@ pub struct System {
     pub hle: bool,
     /// The routines `--hle` leaves translated (`--hle-off ID[,ID...]`).
     pub hle_off: Vec<stela_engine::hle::Id>,
+    /// Let Intel cores slow down to their lowest level with a balanced
+    /// energy preference instead of holding them at their highest
+    /// (`--cpu-balanced`), so a power-limited laptop leaves part of its
+    /// package budget to the integrated GPU
+    /// ([`crate::host_performance::INTEL_BALANCED`]).
+    pub cpu_balanced: bool,
+    /// Let the brightness keys drive the GPU's own Linux backlight
+    /// (`BACKLIGHT_RAW`, such as amdgpu's for an OLED panel) instead of
+    /// ACPI's `_BCM`, raising a dark one at the display's start
+    /// (`--panel-backlight`, [`crate::panel_backlight::NATIVE`]).
+    pub panel_backlight: bool,
     /// The machine's ECID for a bundle built from the Preboot volume
     /// (`--ecid HEX`, nonzero).
     pub ecid: Option<u64>,
@@ -882,6 +974,8 @@ impl Default for System {
             single_user: false,
             bundle_repair: false,
             scanout_mirror: false,
+            gpu_strict_families: false,
+            intel_ccs: false,
             boot_command: None,
             upgrade: false,
             recovery: None,
@@ -925,17 +1019,23 @@ impl Default for System {
             host_core: None,
             keep_running_on_panic: false,
             tlbi_keep: None,
+            i915_guc: None,
             tlbi_verify_check: false,
+            share_aliases: None,
             core_trial: false,
             tier2: None,
             tier2_check: false,
             pack_preload: None,
+            host_cursor: None,
             laptop: None,
+            hybrid_scanout: None,
             asus_mode: None,
             gpu_aspm: None,
             amx_native: None,
             hle: false,
             hle_off: Vec::new(),
+            cpu_balanced: false,
+            panel_backlight: false,
             ecid: None,
             network_check: None,
             audio_check: None,
@@ -1131,6 +1231,12 @@ impl System {
         self.laptop.unwrap_or_default()
     }
 
+    /// Whether the discrete GPU composes an integrated GPU's panel:
+    /// `--hybrid-scanout`, else off.
+    pub fn hybrid_scanout(&self) -> bool {
+        self.hybrid_scanout.unwrap_or(false)
+    }
+
     /// The ASUS thermal policy set before macOS starts: `--asus-mode`,
     /// else [`AsusMode::Performance`].
     pub fn asus_mode(&self) -> AsusMode {
@@ -1146,6 +1252,12 @@ impl System {
         (keep, keep && self.tlbi_verify_check)
     }
 
+    /// Whether one translation serves every virtual alias of its physical
+    /// code ([`SHARE_ALIASES`]): off unless `--share-aliases on`.
+    pub fn share_aliases(&self) -> bool {
+        self.share_aliases.unwrap_or(false)
+    }
+
     /// The GPU links' power management: `--gpu-aspm`, else
     /// [`GpuAspm::Firmware`].
     pub fn gpu_aspm(&self) -> GpuAspm {
@@ -1159,6 +1271,19 @@ impl System {
     /// saved, since compile was 1-4% of PE time (boots 29-30, 2026-11-23).
     pub fn pack_preload(&self) -> bool {
         self.pack_preload == Some(true)
+    }
+
+    /// Whether the pointer is shown at the host's position: only with
+    /// `--host-cursor on`. Off by default until a boot on hardware has
+    /// confirmed the guest's absolute pointer lands where the host shows
+    /// it.
+    pub fn host_cursor(&self) -> bool {
+        self.host_cursor == Some(true)
+    }
+
+    /// Whether i915 may start an Intel GPU's GuC: `--i915-guc`, else auto.
+    pub fn i915_guc(&self) -> crate::intel_guc::Setting {
+        self.i915_guc.unwrap_or_default()
     }
 
     /// Whether tier 2 runs: `--tier2 on`, or `--tier2-check`.
@@ -1459,6 +1584,8 @@ impl fmt::Display for System {
         line.flag(SINGLE_USER, self.single_user)?;
         line.flag(boot_selection::BUNDLE_REPAIR_OPTION, self.bundle_repair)?;
         line.flag(SCANOUT_MIRROR, self.scanout_mirror)?;
+        line.flag(GPU_STRICT_FAMILIES, self.gpu_strict_families)?;
+        line.flag(INTEL_CCS, self.intel_ccs)?;
         line.flag(boot_selection::UPGRADE_OPTION, self.upgrade)?;
         line.flag(
             boot_selection::PAIRED_RECOVERY_OPTION,
@@ -1545,6 +1672,11 @@ impl fmt::Display for System {
             self.tlbi_keep.map(|keep| if keep { "on" } else { "off" }),
         )?;
         line.flag(TLBI_VERIFY_CHECK, self.tlbi_verify_check)?;
+        line.value(
+            SHARE_ALIASES,
+            self.share_aliases.map(|on| if on { "on" } else { "off" }),
+        )?;
+        line.value(I915_GUC, self.i915_guc.map(crate::intel_guc::Setting::name))?;
         line.flag(CORE_TRIAL, self.core_trial)?;
         line.value(TIER2, self.tier2.map(|on| if on { "on" } else { "off" }))?;
         line.flag(TIER2_CHECK, self.tier2_check)?;
@@ -1552,7 +1684,15 @@ impl fmt::Display for System {
             PACK_PRELOAD,
             self.pack_preload.map(|on| if on { "on" } else { "off" }),
         )?;
+        line.value(
+            HOST_CURSOR,
+            self.host_cursor.map(|on| if on { "on" } else { "off" }),
+        )?;
         line.value(LAPTOP, self.laptop.map(Laptop::name))?;
+        line.value(
+            HYBRID_SCANOUT,
+            self.hybrid_scanout.map(|on| if on { "on" } else { "off" }),
+        )?;
         line.value(ASUS_MODE, self.asus_mode.map(AsusMode::name))?;
         line.value(GPU_ASPM, self.gpu_aspm.map(GpuAspm::name))?;
         line.value(AMX_NATIVE, self.amx_native)?;
@@ -1561,6 +1701,8 @@ impl fmt::Display for System {
             "--hle-off",
             (!self.hle_off.is_empty()).then(|| Routines(&self.hle_off)),
         )?;
+        line.flag("--cpu-balanced", self.cpu_balanced)?;
+        line.flag("--panel-backlight", self.panel_backlight)?;
         line.flag("--monitor-trace", self.monitor_trace)?;
         line.flag("--display-trace", self.display_trace)?;
         line.value("--network-check", self.network_check.as_deref())?;

@@ -162,14 +162,52 @@ int atexit(void (*function)(void))
 	return 0;
 }
 
+/* Whether NVK keeps every allocation in system memory (NVK_DEBUG=gart),
+ * which the Metal service sets for a GPU that did not see what the CPU wrote
+ * through a mapping of its own memory (`metal::mapped_memory`): NVK writes
+ * the shaders it uploads and the launch descriptors and constants a command
+ * buffer uploads that way, and an RTX 4060 Laptop GPU on a Meteor Lake MSI
+ * laptop read invalid program headers and zero launch descriptors from it.
+ * The GPU reads its command buffers from system memory already. NVK reads
+ * the variable as an instance is created; set, it stays for the boot. */
+static int nvk_system_memory;
+
+void stela_nvk_place_in_system_memory(void);
+void stela_nvk_place_in_system_memory(void)
+{
+	__atomic_store_n(&nvk_system_memory, 1, __ATOMIC_RELEASE);
+}
+
 /* RADV runs with color compression (DCC) off: under the unified image
  * layouts Stela's Metal device requires, an image a copy fills and a shader
  * then samples read back blank with DCC on (app icons and widgets drew
- * empty on an RX 6800 XT). */
+ * empty on an RX 6800 XT).
+ *
+ * ANV's system heap is all the RAM i915 reports (ANV_SYS_MEM_LIMIT=100), not
+ * the half it keeps of 4 GiB or less: that RAM is the integrated GPU's share,
+ * already held from the guest for the GPU, and the Metal device budgets its
+ * allocations against it. At half, a 2560 MiB share gave a UHD 630 a 1280
+ * MiB heap that the guest memory ANV imports (IOSurfaces, no-copy buffers)
+ * counts in too; it filled with Linux holding 1017 MiB of the share, every
+ * further allocation and import was refused, and WindowServer died.
+ *
+ * ANV runs with Gen12's CCS aux compression off (INTEL_DEBUG=noccs), the
+ * counterpart of RADV's nodcc, unless the boot asks to keep it
+ * (stela_libc_intel_ccs, `--intel-ccs`): with it on, Iris Xe GPUs drew
+ * garbled UI and hung in 10 s context resets; with it off, a Latitude 5340's
+ * Iris Xe ran 13 minutes and 8,465 submissions with no hang (found by
+ * rqffael, stambha issue #35). Nothing else sets INTEL_DEBUG. */
 char *getenv(const char *name)
 {
 	if (name && !strcmp(name, "RADV_DEBUG"))
 		return (char *)"nodcc";
+	if (name && !strcmp(name, "NVK_DEBUG") &&
+	    __atomic_load_n(&nvk_system_memory, __ATOMIC_ACQUIRE))
+		return (char *)"gart";
+	if (name && !strcmp(name, "INTEL_DEBUG"))
+		return stela_libc_intel_ccs() ? NULL : (char *)"noccs";
+	if (name && !strcmp(name, "ANV_SYS_MEM_LIMIT"))
+		return (char *)"100";
 	return NULL;
 }
 
@@ -1102,10 +1140,31 @@ int fstat(int fd, struct stat *result)
 	return 0;
 }
 
-/* The only named files are DRM's nodes and /proc/meminfo, which open answers. */
+/* The only named files are the host's render nodes, a character device each,
+ * whose status is answered from the host's list without opening them, as
+ * Linux's stat opens nothing; and /proc/meminfo, which open answers. */
 int stat(const char *path, struct stat *result)
 {
-	int fd = open(path, O_RDWR);
+	static const char prefix[] = "/dev/dri/renderD";
+	if (path && !strncmp(path, prefix, sizeof(prefix) - 1)) {
+		const char *digits = path + sizeof(prefix) - 1;
+		char *end;
+		unsigned long node = strtoul(digits, &end, 10);
+		if (!isdigit((unsigned char)*digits) || *end)
+			return fail(ENOENT);
+		for (unsigned int index = 0; index < stela_libc_drm_devices(); index++) {
+			struct stela_libc_drm_device device;
+			stela_libc_drm_device(index, &device);
+			if (device.minor + 128ul != node)
+				continue;
+			memset(result, 0, sizeof(*result));
+			result->st_mode = S_IFCHR | 0666;
+			result->st_rdev = makedev(226, (unsigned int)node);
+			return 0;
+		}
+		return fail(ENOENT);
+	}
+	int fd = open(path, O_RDONLY);
 	if (fd < 0)
 		return -1;
 	int status = fstat(fd, result);

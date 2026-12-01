@@ -14,11 +14,12 @@
 //! is refused, and closing a connection releases what it still holds, newest
 //! first, so views and aliases go before the resources under them.
 //!
-//! A lost device refuses every call but releases. Once no connection holds
-//! an object of it, a service given a [`Reopen`] serves a new device in the
-//! next epoch, as a Mac's GPU comes back for the clients that start after
-//! its reset; until then new connections are refused. Connections of the
-//! lost epoch that stay open keep refusing every call but releases.
+//! A lost device refuses every call but releases. At the next connection or
+//! close, a service given a [`Reopen`] serves a new device in the next
+//! epoch, as a Mac's GPU comes back for the clients that start after its
+//! reset. Connections of the lost epoch that stay open keep their objects
+//! with the lost device and keep refusing every call but releases, which
+//! let go of their handles alone.
 use super::{
     command_buffer::blit::Region,
     device::{
@@ -64,6 +65,11 @@ pub mod wire;
 
 /// Opens a new device for the GPU after a loss.
 pub type Reopen<B, C> = Box<dyn FnMut() -> Result<Device<B, C>, Error> + Send>;
+
+/// Why a lost device's reopen waits, asked before each one: `Some` while it
+/// must not run yet, as while a kernel driver still resets the GPU. A wait
+/// is no failed reopen.
+pub type ReopenWait = Box<dyn FnMut() -> Option<&'static str> + Send>;
 
 /// What the platform sets up on a device [`Reopen`] made, before it serves.
 pub type Prepare<B, C> = Box<dyn FnMut(&mut Device<B, C>) + Send>;
@@ -231,6 +237,19 @@ struct Connection {
     /// samplers its functions take as arguments, and those its pipelines'
     /// GPU-encoded commands and mesh draws bind, may then be.
     bicubic: bool,
+    /// The process that holds it, `name[pid]`, from its first report
+    /// ([`reporter`]).
+    process: Option<String>,
+}
+
+/// The `name[pid]` the guest bundle opens each of its reports with
+/// (`Gate.m`), or `None` for a report without one.
+fn reporter(text: &str) -> Option<&str> {
+    let end = text.find("] ")?;
+    let open = text[..end].rfind('[')?;
+    let pid = &text[open + 1..end];
+    (open > 0 && !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| &text[..=end])
 }
 
 impl Connection {
@@ -270,6 +289,19 @@ pub struct MemoryReport {
     pub device: crate::metal::device::DeviceMemory,
     pub dropped: Dropped,
     pub connections: Vec<ConnectionMemory>,
+    /// Lost devices a reopened one replaced: those still proving their
+    /// queues idle, and those let go with what they allocated kept, as
+    /// their backends could not prove the GPU stopped using it.
+    pub lost: LostDevices,
+}
+
+/// Lost devices a reopened one replaced ([`MemoryReport::lost`]).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LostDevices {
+    pub retiring: usize,
+    pub kept: u64,
+    /// The bytes the kept ones had allocated, which stay allocated.
+    pub kept_bytes: u64,
 }
 
 /// A connection's objects and the bytes it counts.
@@ -391,6 +423,11 @@ pub struct Service<B: Backend, C: Compiler> {
     /// The platform's ticks at the first and the last of those reopens.
     failed_from: u64,
     failed_at: u64,
+    /// The platform's ticks at the first reopen since the loss that waited
+    /// ([`Self::with_reopen_wait`]): the failures that follow count their
+    /// span from it, so a wait does not lengthen the time before the
+    /// platform ends a session no GPU serves.
+    waiting_from: Option<u64>,
     /// What the last call made, for the platform's log: a render pipeline's
     /// stages and vertex fetch.
     noted: Option<String>,
@@ -422,6 +459,7 @@ pub struct Service<B: Backend, C: Compiler> {
     /// The read-back the call served now started.
     read_back_started: Option<StartedReadBack>,
     reopen: Option<Reopen<B, C>>,
+    reopen_wait: Option<ReopenWait>,
     prepare: Option<Prepare<B, C>>,
     /// Lost devices a reopened one replaced, oldest first, each dropped
     /// once its backend's idle steps end ([`Self::retire_step`]).
@@ -429,6 +467,26 @@ pub struct Service<B: Backend, C: Compiler> {
     /// Whether a lost device the reopened one replaces is kept unreleased
     /// ([`Self::keep_lost_devices`]).
     keep_lost: bool,
+    /// Lost devices let go with their memory kept, and its bytes.
+    lost_kept: (u64, u64),
+    /// The pipelines whose unlinked fragment inputs the log named, by
+    /// their log line ([`Self::note_unlinked_varyings`]).
+    unlinked_noted: alloc::collections::BTreeSet<String>,
+    /// The platform's ticks a reopened device's first submission has to
+    /// signal in before it serves ([`Self::check_reopened`]).
+    first_work_ticks: Option<u64>,
+    /// A reopened device whose first submission has not signaled yet.
+    probing: Option<Probing<B, C>>,
+}
+
+/// A reopened device that serves once its first submission signals
+/// ([`Service::check_reopened`]).
+struct Probing<B: Backend, C: Compiler> {
+    device: Device<B, C>,
+    epoch: DeviceEpoch,
+    semaphore: super::vulkan::object::Semaphore,
+    /// The platform's ticks at the submission.
+    since: u64,
 }
 
 impl<B: Backend, C: Compiler> Service<B, C> {
@@ -447,6 +505,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             reopen_error: None,
             failed_from: 0,
             failed_at: 0,
+            waiting_from: None,
             noted: None,
             dropped: Dropped::default(),
             served: (0, Status::Ok),
@@ -459,9 +518,14 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             read_back_from: None,
             read_back_started: None,
             reopen: None,
+            reopen_wait: None,
             prepare: None,
             replaced: Vec::new(),
             keep_lost: false,
+            lost_kept: (0, 0),
+            unlinked_noted: alloc::collections::BTreeSet::new(),
+            first_work_ticks: None,
+            probing: None,
         }
     }
 
@@ -471,12 +535,33 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         self
     }
 
+    /// Asks `wait` before each reopen of a lost device, which waits while it
+    /// answers a reason: the connection that asked reports it, and the next
+    /// connection or close asks again.
+    pub fn with_reopen_wait(mut self, wait: ReopenWait) -> Self {
+        self.reopen_wait = Some(wait);
+        self
+    }
+
     /// Keeps each lost device unreleased once a reopened one replaces it,
     /// for a driver whose release of a device the kernel lost may wait
     /// without bound: RADV's closes its file, whose close waits for the VM
     /// work an amdgpu reset holds back, in the turn every client waits on.
     pub fn keep_lost_devices(mut self) -> Self {
         self.keep_lost = true;
+        self
+    }
+
+    /// Serves a reopened device only once an empty submission on it has
+    /// signaled within `ticks` of the platform's clock, as the first open
+    /// checks its device ([`super::open::first_submission`]), without waiting
+    /// in a call: until it signals, each connection or close that asks says
+    /// the reopen waits, which is no failed reopen. A submission that did not
+    /// signal in time, or that the kernel driver refused, fails the reopen,
+    /// and the device stays unreleased, as one whose GPU hung is reset by its
+    /// kernel driver.
+    pub fn check_reopened(mut self, ticks: u64) -> Self {
+        self.first_work_ticks = Some(ticks);
         self
     }
 
@@ -508,15 +593,32 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                 allocated: 0,
                 negotiated: false,
                 bicubic: false,
+                process: None,
             },
         );
         Ok(id)
+    }
+
+    /// The process that holds `connection`, as its first report named it
+    /// (`name[pid]`); `None` before it reported anything.
+    pub fn process(&self, connection: NonZeroU64) -> Option<&str> {
+        self.connections
+            .get(&connection)
+            .and_then(|open| open.process.as_deref())
     }
 
     /// Closes a connection and releases its objects, newest first. The
     /// device keeps what in-flight work uses until that work completes.
     pub fn disconnect(&mut self, connection: NonZeroU64) -> Result<(), Fault> {
         let mut closed = self.connections.remove(&connection).ok_or(Fault::CLOSED)?;
+        // A connection of a lost epoch names objects of the lost device,
+        // which keeps them: the device served now has nothing of it.
+        if closed.objects.epoch() != self.epoch {
+            closed.objects.close();
+            drop(closed);
+            self.recover();
+            return Ok(());
+        }
         // Its held work never runs, so nothing it names outlives the close.
         self.device.abandon(connection.get());
         closed.objects.close();
@@ -557,58 +659,147 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         ));
     }
 
-    /// Serves a new device in the next epoch once no connection holds an
-    /// object of the lost one. A connection that stays open holding nothing
-    /// (a process that keeps its `MTLDevice` but made nothing, or released
-    /// all) no longer keeps every later client from the GPU; it stays in
-    /// the lost epoch and is answered `DeviceLost`, as a Mac's `MTLDevice`
-    /// is after a GPU reset. The lost device keeps what its backend could
-    /// not prove stopped.
+    /// Serves a new device in the next epoch at the first connection or
+    /// close after a loss. A connection of the lost epoch that stays open,
+    /// holding objects or not, no longer keeps every later client from the
+    /// GPU: it stays in the lost epoch, its objects stay with the lost
+    /// device, and it is answered `DeviceLost`, as a Mac's `MTLDevice` is
+    /// after a GPU reset. MGKFN's setup screen held 47 objects of a lost
+    /// Iris Xe and every WindowServer after it was refused and crashed. The
+    /// lost device keeps what its backend could not prove stopped.
     fn recover(&mut self) {
         self.retire_step();
-        if !self.device.is_lost()
-            || self
-                .connections
-                .values()
-                .any(|connection| !connection.objects.is_empty())
-        {
+        if !self.device.is_lost() {
+            return;
+        }
+        if self.reopen.is_none() {
+            return;
+        }
+        if self.probing.is_some() {
+            self.probe_reopened();
+            return;
+        }
+        if let Some(reason) = self.reopen_wait.as_mut().and_then(|wait| wait()) {
+            let now = (self.device.clock())();
+            self.waiting_from.get_or_insert(now);
+            self.refused
+                .push(format!("the lost device waits to reopen: {reason}"));
             return;
         }
         let (Some(reopen), Ok(epoch)) = (self.reopen.as_mut(), self.epoch.next()) else {
             return;
         };
         match reopen() {
-            Ok(mut device) => {
-                if let Some(prepare) = self.prepare.as_mut() {
-                    prepare(&mut device);
+            Ok(mut device) if self.first_work_ticks.is_some() => {
+                match super::open::submit_first(device.backend()) {
+                    Ok(semaphore) => {
+                        self.probing = Some(Probing {
+                            device,
+                            epoch,
+                            semaphore,
+                            since: (self.device.clock())(),
+                        });
+                        self.probe_reopened();
+                    }
+                    Err(error) => {
+                        // Its first work may have reached the GPU.
+                        core::mem::forget(device);
+                        self.reopen_failed(error);
+                    }
                 }
-                let clock = self.device.clock();
-                let lost = core::mem::replace(&mut self.device, device);
-                if self.keep_lost {
-                    core::mem::forget(lost);
-                } else {
-                    self.replaced.push(lost);
-                }
-                self.device.set_clock(clock);
-                self.epoch = epoch;
-                self.shares = sharing::Shares::default();
-                self.signaled = 0;
-                self.loss_described = false;
-                self.pins_reported = false;
-                self.failed_reopens = 0;
-                self.reopen_error = None;
             }
-            Err(error) => {
-                let now = (self.device.clock())();
-                if self.failed_reopens == 0 {
-                    self.failed_from = now;
-                }
-                self.failed_at = now;
-                self.failed_reopens = self.failed_reopens.saturating_add(1);
-                self.reopen_error = Some(format!("{error:?}"));
-                self.refused.push(format!("{REOPEN_FAILED}{error:?}"));
+            Ok(device) => self.serve_reopened(device, epoch),
+            Err(error) => self.reopen_failed(error),
+        }
+    }
+
+    /// Looks, without waiting, whether the reopened device's first
+    /// submission signaled ([`Self::check_reopened`]): it then serves; while
+    /// within its bound the reopen waits; past it, or refused, the reopen
+    /// failed and the device is kept unreleased.
+    fn probe_reopened(&mut self) {
+        let Some(probing) = self.probing.as_mut() else {
+            return;
+        };
+        let now = (self.device.clock())();
+        let signaled = super::open::first_signaled(probing.device.backend(), probing.semaphore, 0);
+        let within = now.wrapping_sub(probing.since) < self.first_work_ticks.unwrap_or(0);
+        match signaled {
+            Ok(true) => {
+                let Probing { device, epoch, .. } = self.probing.take().expect("probed above");
+                self.serve_reopened(device, epoch);
+            }
+            Ok(false) if within => {
+                self.waiting_from.get_or_insert(probing.since);
+                self.refused.push(String::from(
+                    "the lost device waits to reopen: the reopened device's first submission \
+                     has not signaled yet",
+                ));
+            }
+            result => {
+                let probing = self.probing.take().expect("probed above");
+                // The GPU may yet run its work: releasing the device would
+                // wait for the kernel driver's reset of it.
+                core::mem::forget(probing.device);
+                self.reopen_failed(result.err().unwrap_or(Error::Unsupported(
+                    "the reopened device's first submission did not signal in time",
+                )));
             }
         }
+    }
+
+    /// Serves the reopened `device` in `epoch` in place of the lost one.
+    fn serve_reopened(&mut self, mut device: Device<B, C>, epoch: DeviceEpoch) {
+        if let Some(prepare) = self.prepare.as_mut() {
+            prepare(&mut device);
+        }
+        let clock = self.device.clock();
+        // Connections of the lost epoch that still hold objects keep them
+        // with the lost device: their calls but releases are refused, and
+        // their releases and closes leave the reopened device alone.
+        let (holders, held) = self
+            .connections
+            .values()
+            .filter(|connection| !connection.objects.is_empty())
+            .fold((0usize, 0usize), |(holders, held), connection| {
+                (holders + 1, held + connection.objects.len())
+            });
+        if holders != 0 {
+            self.refused.push(format!(
+                "the lost device reopened while {holders} connections of its epoch hold {held} \
+                 objects: they keep them with the lost device, which keeps what it cannot \
+                 prove the GPU stopped using, and their calls but releases are refused"
+            ));
+        }
+        let lost = core::mem::replace(&mut self.device, device);
+        if self.keep_lost {
+            self.lost_kept.0 += 1;
+            self.lost_kept.1 += lost.memory().allocated;
+            core::mem::forget(lost);
+        } else {
+            self.replaced.push(lost);
+        }
+        self.device.set_clock(clock);
+        self.epoch = epoch;
+        self.shares = sharing::Shares::default();
+        self.signaled = 0;
+        self.loss_described = false;
+        self.pins_reported = false;
+        self.failed_reopens = 0;
+        self.reopen_error = None;
+        self.waiting_from = None;
+    }
+
+    /// Counts a reopen that failed with `error`.
+    fn reopen_failed(&mut self, error: Error) {
+        let now = (self.device.clock())();
+        if self.failed_reopens == 0 {
+            self.failed_from = self.waiting_from.take().unwrap_or(now);
+        }
+        self.failed_at = now;
+        self.failed_reopens = self.failed_reopens.saturating_add(1);
+        self.reopen_error = Some(format!("{error:?}"));
+        self.refused.push(format!("{REOPEN_FAILED}{error:?}"));
     }
 
     /// How the device stands after a loss: whether it is lost, and the
@@ -635,7 +826,15 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         let Some(oldest) = self.replaced.first_mut() else {
             return;
         };
-        if oldest.backend().idle_step() != IdleStep::Waiting {
+        let step = oldest.backend().idle_step();
+        if step == IdleStep::Unproven {
+            // Its backend keeps every handle as it drops, the memory too
+            // ([`crate::metal::native`]'s drop): dev64's Iris Xe kept 3.5 GB
+            // of a lost device after i915 reset the hung context.
+            self.lost_kept.0 += 1;
+            self.lost_kept.1 += oldest.memory().allocated;
+        }
+        if step != IdleStep::Waiting {
             drop(self.replaced.remove(0));
         }
     }
@@ -705,6 +904,11 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                     allocated: held.allocated,
                 })
                 .collect(),
+            lost: LostDevices {
+                retiring: self.replaced.len(),
+                kept: self.lost_kept.0,
+                kept_bytes: self.lost_kept.1,
+            },
         }
     }
 
@@ -812,8 +1016,16 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             Operation::Report => {
                 let request: wire::ReportRequest = call.request()?;
                 let text = call.memory.read(request.text)?;
-                self.refused
-                    .push(String::from_utf8_lossy(&text).into_owned());
+                let text = String::from_utf8_lossy(&text).into_owned();
+                // The bundle names its process in each report: the
+                // connection's later log lines name it too.
+                if let (Some(name), Some(open)) =
+                    (reporter(&text), self.connections.get_mut(&connection))
+                    && open.process.is_none()
+                {
+                    open.process = Some(String::from(name));
+                }
+                self.refused.push(text);
                 call.reply(&wire::Empty {})
             }
             Operation::NewLibrary => self.new_library(&mut call),
@@ -836,6 +1048,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             Operation::ArgumentLayout => reflection::argument_layout(&mut call),
             Operation::NewBuffer => self.new_buffer(&mut call),
             Operation::NewImportedBuffer => self.new_imported_buffer(&mut call),
+            Operation::NewImportedBufferAt => self.new_imported_buffer_at(&mut call),
             Operation::FormatAlignments => self.format_alignments(&mut call),
             Operation::SparseTileSize => self.sparse_tile_size(&mut call),
             Operation::BufferDidModifyRange => self.buffer_did_modify_range(&mut call),
@@ -1048,6 +1261,14 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         let epoch = self.epoch;
         let handle = ObjectHandle::decode(handle).ok_or(Fault::STALE)?;
         let held = self.connection(connection)?;
+        // An object of a lost epoch stays with the lost device: the
+        // connection lets go of its handle alone.
+        let lost = held.objects.epoch();
+        if lost != epoch {
+            let entry = held.objects.remove(connection, lost, handle)?;
+            held.allocated -= entry.bytes;
+            return Ok(());
+        }
         let entry = held.objects.get(connection, epoch, handle)?;
         let (object, serial) = (entry.object, entry.serial);
         self.destroy(connection, object, serial)?;

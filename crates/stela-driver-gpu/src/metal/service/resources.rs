@@ -5,9 +5,10 @@ use super::{
         AUTOMATIC, BufferRangeRequest, BufferResponse, Empty, Fault, FormatAlignmentsResponse,
         Handle, HeapBufferSizeRequest, HeapDescriptorRecord, HeapUsageRequest, HeapUsageResponse,
         NewBufferRequest, NewBufferTextureRequest, NewHeapBufferRequest, NewHeapTextureRequest,
-        NewImportedBufferRequest, NewTextureViewRequest, PixelFormatRequest,
-        SamplerDescriptorRecord, SamplerResponse, SizeAndAlignRecord, Span, SparseTileRequest,
-        SparseTileResponse, Status, TextureBytesRequest, TextureDescriptorRecord, TextureResponse,
+        NewImportedBufferAtRequest, NewImportedBufferRequest, NewTextureViewRequest,
+        PixelFormatRequest, SamplerDescriptorRecord, SamplerResponse, SizeAndAlignRecord, Span,
+        SparseTileRequest, SparseTileResponse, Status, TextureBytesRequest,
+        TextureDescriptorRecord, TextureResponse,
     },
 };
 use crate::metal::{
@@ -108,6 +109,18 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         let buffer = self
             .device
             .new_imported_buffer(memory, request.length, options)?;
+        self.take_memory(call.connection, request.memory)?;
+        let response = self.adopt_buffer(call.connection, buffer)?;
+        call.reply(&response)
+    }
+
+    pub(super) fn new_imported_buffer_at(&mut self, call: &mut Call) -> Result<(), Fault> {
+        let request: NewImportedBufferAtRequest = call.request()?;
+        let options = options(request.options)?;
+        let memory = self.object::<MemoryId>(call.connection, request.memory)?;
+        let buffer =
+            self.device
+                .new_imported_buffer_at(memory, request.offset, request.length, options)?;
         self.take_memory(call.connection, request.memory)?;
         let response = self.adopt_buffer(call.connection, buffer)?;
         call.reply(&response)
@@ -472,9 +485,10 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         if count > NOTED_HEAP_NILS {
             return;
         }
+        let process = self.process(connection).unwrap_or("unnamed");
         self.noted = Some(alloc::format!(
-            "HEAP NIL {count} connection={connection} heap={size} resources={resources} \
-             used={used} largest={largest} asked={}@{:#x} {what}",
+            "HEAP NIL {count} connection={connection} process={process} heap={size} \
+             resources={resources} used={used} largest={largest} asked={}@{:#x} {what}",
             asked.size,
             asked.align,
         ));

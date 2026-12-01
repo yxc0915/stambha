@@ -667,11 +667,7 @@ impl KernelWork {
         let _watched = Watched::enter();
         self.reservation
             .identity
-            .check_clock_root()
-            .map_err(Error::Work)?;
-        self.reservation
-            .identity
-            .check_dispatch()
+            .check_irq_cpu()
             .map_err(Error::Work)?;
         let runtime = self.executor.runtime();
         // A continuation of this processor's own holds the lock below. The
@@ -681,20 +677,23 @@ impl KernelWork {
         if super::storage::host_drivers_held_here() {
             return Err(Error::Work(WorkError::WouldDeadlock));
         }
-        // SAFETY: loader root on this physical BSP, no native
-        // or IRQ frame; every continuation was checked in this same domain.
+        // SAFETY: loader root on this physical BSP, no native or IRQ frame
+        // (verified immediately below, just as `Self::dispatch` does so calls
+        // from the guest run loop's tagged guest roots are admitted).
         let _root = unsafe { RestoreRoot::enter(self.root) };
+        self.reservation
+            .identity
+            .check_clock_root()
+            .map_err(Error::Work)?;
+        self.reservation
+            .identity
+            .check_dispatch()
+            .map_err(Error::Work)?;
         match runtime.current_id() {
             Ok(_) => return Err(Error::Work(WorkError::WouldDeadlock)),
             Err(WorkError::Unavailable) => {}
             Err(error) => return Err(Error::Work(error)),
         }
-        // This checks the original allocation/entered root link only;
-        // it supplies no rate, timer, firmware-service or task admission grant.
-        self.reservation
-            .identity
-            .check_clock_root()
-            .map_err(Error::Work)?;
         let deadline = self.deadline_us(timeout_us)?;
         if self.busy.replace(true) {
             return Err(Error::Work(WorkError::Busy));
@@ -790,6 +789,54 @@ impl KernelWork {
             body(self.executor.runtime())
         })?
         .map_err(Error::Work)
+    }
+
+    /// [`Self::dispatch_linux`] for a fatal stop on the boot processor: the
+    /// host drivers' lock is waited for `wait_micros` at most, and every
+    /// refusal is returned, never waited out or turned into a second stop.
+    /// `None` on another processor, before the clock is installed, or when
+    /// another processor kept the lock.
+    #[cfg(feature = "nvk")]
+    pub(super) fn dispatch_linux_within<T>(
+        &'static self,
+        wait_micros: u64,
+        body: impl FnOnce(Pin<&'static work::Runtime<SLOTS>>) -> Result<T, WorkError>,
+    ) -> Option<Result<T, Error>> {
+        let clock = self.installed_clock?;
+        let identity = &self.reservation.identity;
+        if !identity.owner_here() {
+            return None;
+        }
+        let admitted = (|| {
+            identity.check_irq_cpu()?;
+            if identity.in_interrupt() {
+                return Err(WorkError::InterruptContext);
+            }
+            Ok(())
+        })();
+        if let Err(error) = admitted {
+            return Some(Err(Error::Work(error)));
+        }
+        let _watched = Watched::enter();
+        // SAFETY: the loader root on this physical BSP, with no IRQ frame,
+        // which the checks above and below refuse.
+        let root = unsafe { RestoreRoot::enter_within(self.root, wait_micros) }?;
+        let result = (|| {
+            identity.check_clock_root()?;
+            identity.check_dispatch()?;
+            if self.linux_execution.get().is_some() {
+                return Err(WorkError::Busy);
+            }
+            // SAFETY: as in `dispatch_linux`: the kept loader root on the
+            // owning BSP. This scope ends after every active frame returns
+            // or parks.
+            let execution = unsafe { clock.enter_driver_execution()? };
+            self.linux_execution.set(Some(NonNull::from(&execution)));
+            let _clear = ClearLinuxExecution(&self.linux_execution);
+            body(self.executor.runtime())
+        })();
+        drop(root);
+        Some(result.map_err(Error::Work))
     }
 
     /// [`Self::dispatch_linux`] from a processor other than the boot

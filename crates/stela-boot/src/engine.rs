@@ -1325,6 +1325,15 @@ fn run_machine<H: Host>(
             "TLBI KEEP off: --tlbi-verify-check does nothing without --tlbi-keep on\n"
         ));
     }
+    machine.set_share_aliases(options.share_aliases());
+    if options.share_aliases() {
+        output::arguments(format_args!(
+            "SHARE ALIASES on (--share-aliases on): system-mode blocks compile position \
+             independent where they can, and every virtual alias of their physical code runs one \
+             copy; each beat logs PES SHARE ALIASES checks=... mismatches=..., mismatches 0 in a \
+             correct engine\n"
+        ));
+    }
     let hle = stela_engine::hle::Config::boot(options.hle, &options.hle_off);
     if options.hle {
         output::arguments(format_args!("HLE {}\n", hle.describe(&options.hle_off)));
@@ -1375,6 +1384,25 @@ fn run_machine<H: Host>(
         output::arguments(format_args!(
             "DISPLAY TRACE enabled: per-swap DCP reports\n"
         ));
+    }
+    if options.host_cursor() {
+        if options.guest_trackpad().is_some() {
+            output::arguments(format_args!(
+                "HOST CURSOR off: --trackpad's touch frames move the guest's own pointer, \
+                 which the host cannot follow\n"
+            ));
+        } else {
+            let shared = &stela_soc::dcp::host_cursor::HOST_CURSOR;
+            shared.enable();
+            machine
+                .devices
+                .with(|devices| devices.set_display_host_cursor(shared));
+            output::arguments(format_args!(
+                "HOST CURSOR on: mouse motion is accelerated on the host and given to the \
+                 guest's absolute pointer; the display shows the pointer at the host's position \
+                 at each vblank once it has learned the hotspot\n"
+            ));
+        }
     }
     machine.set_monitor_tracing(options.monitor_trace);
     if options.monitor_trace {
@@ -1577,6 +1605,9 @@ fn finish<H: Host>(
                 }
                 output::arguments(format_args!("STOP reset: {reset}\n"));
             }
+            if machine.step_timing().is_none() && machine.hle_enabled() {
+                run::hle_report(machine);
+            }
             // The run is over: its blocks' memory goes to proving the new
             // ones.
             machine.discard_every_block();
@@ -1761,11 +1792,24 @@ pub(crate) unsafe fn in_loader_root_at_stop<T>(root: u64, call: impl FnOnce() ->
     unsafe { storage::at_stop_in_loader_root(root, call) }
 }
 
+/// What a stop raised inside a GPU driver's probe adds to its reason: the
+/// GPU, the turn, and another GPU that could have drawn in its place
+/// ([`gpu::probe_stop`]). None outside a probe.
+pub(crate) fn gpu_probe_stop() -> Option<alloc::string::String> {
+    gpu::probe_stop()
+}
+
 /// Unload the GPUs' firmware before a fatal stop, where one can
 /// (`gpu::gate::stop_for_fatal`).
 pub(crate) fn stop_gpus_for_fatal() {
     #[cfg(feature = "nvk")]
     gpu::gate::stop_for_fatal();
+}
+
+/// Before a stop draws its reason: the firmware's screen back when a GPU
+/// claim holds it and nothing ended its picture ([`gpu::picture_at_stop`]).
+pub(crate) fn firmware_picture_at_stop() {
+    gpu::picture_at_stop();
 }
 
 /// What `--tier2` and `--tier2-check` ask of every PE's machine.

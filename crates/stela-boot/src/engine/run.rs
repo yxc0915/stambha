@@ -2824,6 +2824,29 @@ impl Heartbeat {
                 }
             }
             output::arguments(format_args!("{line}\n{sampled}"));
+            // `--share-aliases on`: what one translation per physical code
+            // did, every PE's together; mismatches are runs that reached
+            // code that is not position independent at a page base not its
+            // own, zero in a correct engine.
+            if per_pe.iter().any(|counts| !counts.share_aliases.is_empty()) {
+                let mut share = stela_engine::machine::engine::ShareAliasCounts::default();
+                for counts in per_pe.iter() {
+                    share.add(&counts.share_aliases);
+                }
+                output::arguments(format_args!(
+                    "PES SHARE ALIASES checks={} mismatches={} mapped={} owners={} \
+                     unshared={} shared_fetches={} made={} unindexed={} failed={}\n",
+                    share.checks,
+                    share.mismatches,
+                    share.mapped,
+                    share.owners,
+                    share.unshared,
+                    share.shared_fetches,
+                    share.made,
+                    share.unindexed,
+                    share.failed,
+                ));
+            }
             // `--tlbi-keep on`: what keeping the contexts across those TLBIs
             // did, every PE's together and then each PE's kept/dropped, and
             // every mismatch `--tlbi-verify-check` found.
@@ -3158,22 +3181,29 @@ fn heap_report(heap: &stela_boot_core::heap::Usage) {
     super::large_blocks::report();
 }
 
-/// `HEAP OWNERS linux=40/52M libc=900/1350M rest=600M`: the heap bytes
-/// the Linux environment and the C library (Mesa, NAK, LLVM) hold now and
-/// at most, and the rest of the live heap (engine, devices, tables).
+/// `HEAP OWNERS linux=40/52M libc=900/1350M rest=600M page_runs=1200/1248M
+/// arenas=39 fallbacks=0`: the heap bytes the Linux environment and the C
+/// library (Mesa, NAK, LLVM) hold now and at most, the rest of the live heap
+/// (engine, devices, tables), and Linux's page runs in their arenas' bytes,
+/// with the runs the heap served when no arena could be had.
 fn owner_report(live: usize) {
     let (linux, linux_peak) = stela_linux::heap::usage();
     #[cfg(feature = "nvk")]
     let (libc, libc_peak) = super::gpu::client::LIBC_HEAP.usage();
     #[cfg(not(feature = "nvk"))]
     let (libc, libc_peak) = (0, 0);
+    let runs = crate::native_memory::SOURCE.run_usage();
     output::arguments(format_args!(
-        "HEAP OWNERS linux={}/{}M libc={}/{}M rest={}M\n",
+        "HEAP OWNERS linux={}/{}M libc={}/{}M rest={}M page_runs={}/{}M arenas={} fallbacks={}\n",
         linux >> 20,
         linux_peak >> 20,
         libc >> 20,
         libc_peak >> 20,
         live.saturating_sub(linux + libc) >> 20,
+        runs.used >> 20,
+        runs.arena_bytes >> 20,
+        runs.arenas,
+        runs.fallbacks,
     ));
 }
 

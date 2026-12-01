@@ -22,12 +22,14 @@ use super::{
     vertex::VertexFormat,
     vulkan::{
         FormatFeatures, PhysicalDeviceType, ResolveModes, SampleCounts,
-        physical::{Features, FormatSupport, PhysicalDevice},
+        physical::{Features, FormatSupport, HeapLayout, PhysicalDevice},
     },
 };
 use alloc::{boxed::Box, string::String, vec::Vec};
 
 pub mod block;
+#[cfg(test)]
+pub(crate) mod tests;
 
 option_set! {
     /// Shader constructs the AIR → NIR → vendor compiler path lowers with
@@ -119,6 +121,9 @@ pub struct Platform {
     pub linear_offset_alignment: u64,
     /// The backend's sparse page size, which is also its tile size.
     pub sparse_page_bytes: u64,
+    /// How the Vulkan driver's memory heaps share memory, which decides the
+    /// memory the GPU works in (`recommendedMaxWorkingSetSize`).
+    pub heaps: HeapLayout,
 }
 
 /// One capability this device does not provide and the layer that lacks it.
@@ -339,6 +344,14 @@ pub struct Capabilities {
     /// read and write the attachment as storage in a fragment shader
     /// interlock section.
     pub framebuffer_reads: bool,
+    /// Storage images are single-sample alone: the driver has no
+    /// multisampled ones (`shaderStorageImageMultisample`, which ANV reports
+    /// on no Intel GPU). Multisampled textures then have no storage views,
+    /// and framebuffer reads, which read and write an attachment's samples
+    /// through them, reach single-sample attachments alone: a pipeline that
+    /// would access a multisampled attachment as storage, and a multisampled
+    /// tile pipeline, are refused ([`Capabilities::framebuffer_reads_at`]).
+    pub single_sample_storage: bool,
     /// Fragment functions can run the fragment tests themselves, on copies
     /// of the pass's depth and stencil attachments in their interlock
     /// section: those that write the stencil reference on a device without
@@ -368,6 +381,57 @@ pub struct Capabilities {
     texel_buffer_alignment: TexelBufferAlignment,
 }
 
+/// The requirements of Metal3 beyond Mac2 and of Apple7 beyond Apple6 and
+/// Metal3, by their names among a device's gaps.
+const METAL3_NEEDS: [&str; 5] = [
+    "mesh shaders",
+    "function pointers",
+    "dynamic libraries",
+    "fast resource loading",
+    "MetalFX upscaling",
+];
+const APPLE7_NEEDS: [&str; 2] = ["simdgroup matrices", "barycentric coordinates"];
+/// The gap of a device whose framebuffer reads reach single-sample
+/// attachments alone ([`Capabilities::single_sample_storage`]).
+const MULTISAMPLED_FRAMEBUFFER_READS: &str = "multisampled framebuffer reads";
+/// The gap of a device whose stencil resolves cannot follow a min or max
+/// depth resolve ([`Capabilities::stencil_follows_depth`]).
+const STENCIL_FOLLOWS_DEPTH: &str = "stencil resolve following a min or max depth resolve";
+/// What Apple4 needs beyond Apple3, by its gaps' names: Apple1's and
+/// Apple2's formats, then Apple4's own.
+const APPLE4_NEEDS: [&str; 7] = [
+    "ETC2 and EAC sampling",
+    "PVRTC sampling",
+    "16-bit packed render targets",
+    "ASTC LDR sampling",
+    "imageblocks and tile functions",
+    "raster order groups",
+    MULTISAMPLED_FRAMEBUFFER_READS,
+];
+/// What Apple5 needs beyond Apple4, by its gaps' names.
+const APPLE5_NEEDS: [&str; 2] = ["stencil resolve", STENCIL_FOLLOWS_DEPTH];
+/// What Apple6 needs beyond Apple5, by its gaps' names, in the order the
+/// derivation checks them.
+const APPLE6_NEEDS: [&str; 6] = [
+    "sparse textures",
+    "vertex amplification",
+    "function pointers in render pipelines",
+    "render dynamic libraries",
+    "texture atomics",
+    "ASTC HDR sampling",
+];
+/// What Apple3 needs, by its gaps' names: Mac2, with the Common families
+/// it contains, and framebuffer reads in draw order, which take raster
+/// order groups.
+const APPLE3_NEEDS: [&str; 6] = [
+    "GPU family Common1",
+    "GPU family Common2",
+    "GPU family Common3",
+    "GPU family Mac2",
+    "raster order groups",
+    "framebuffer reads",
+];
+
 impl Capabilities {
     pub fn derive(
         device: &PhysicalDevice,
@@ -375,14 +439,180 @@ impl Capabilities {
         shaders: ShaderFeatures,
         api: ApiFeatures,
     ) -> Self {
+        Self::derive_families(device, platform, shaders, api, strict_families())
+    }
+
+    /// [`Self::derive`] with the strict Apple families or without them,
+    /// whatever the boot asked for ([`set_strict_families`]).
+    pub fn derive_families(
+        device: &PhysicalDevice,
+        platform: &Platform,
+        shaders: ShaderFeatures,
+        api: ApiFeatures,
+        strict_families: bool,
+    ) -> Self {
         Derivation {
             device,
             platform,
             shaders,
             api,
             gaps: Vec::new(),
+            strict_families,
         }
         .run()
+    }
+
+    /// One line for the boot log of a device in Apple3, whose Apple4 to
+    /// Apple6 RenderBox asks for one after another: what a device without
+    /// multisampled storage images claims without them, which the strict
+    /// families would have kept in Apple3 ([`set_strict_families`]), and the
+    /// first of Apple4 to Apple6 it is out of with what it lacks of it.
+    /// `None` for a device in Apple6 with multisampled storage images, or in
+    /// no Apple family.
+    pub fn family_note(&self) -> Option<String> {
+        use core::fmt::Write;
+        if !self.supports_family(GpuFamily::Apple3) {
+            return None;
+        }
+        let mut line = String::new();
+        let relaxed = [GpuFamily::Apple6, GpuFamily::Apple5, GpuFamily::Apple4]
+            .into_iter()
+            .find(|family| self.supports_family(*family))
+            .filter(|_| self.single_sample_storage);
+        if let Some(highest) = relaxed {
+            let stencil = if self.supports_family(GpuFamily::Apple5) {
+                ", stencil resolves following a min or max depth resolve"
+            } else {
+                ""
+            };
+            let _ = write!(
+                line,
+                "{}: Metal device claims {highest:?} without multisampled storage images (no \
+                 multisampled framebuffer reads, multisampled 16-bit packed targets{stencil}): a \
+                 pipeline, texture or pass that needs them is refused alone; \
+                 {STRICT_FAMILIES_OPTION} on the startup choice's line keeps it in Apple3",
+                self.name
+            );
+        }
+        let out = [
+            (GpuFamily::Apple4, &APPLE4_NEEDS[..]),
+            (GpuFamily::Apple5, &APPLE5_NEEDS[..]),
+            (GpuFamily::Apple6, &APPLE6_NEEDS[..]),
+        ]
+        .into_iter()
+        .find(|(family, _)| !self.supports_family(*family));
+        if let Some((family, needs)) = out {
+            let missing: Vec<&str> = needs
+                .iter()
+                .copied()
+                .filter(|need| self.gaps.iter().any(|gap| gap.capability == *need))
+                .collect();
+            let missing = if missing.is_empty() {
+                alloc::format!("GPU family {family:?}")
+            } else {
+                missing.join(", ")
+            };
+            if !line.is_empty() {
+                line.push_str("; ");
+            }
+            let _ = write!(
+                line,
+                "{}: Metal device stays out of {family:?} (no {missing})",
+                self.name
+            );
+        }
+        (!line.is_empty()).then_some(line)
+    }
+
+    /// One line for the boot log of a device outside Metal3 or Apple7, the
+    /// families of every Apple GPU macOS 27 runs on: its name, the highest
+    /// Apple family it is in, and what each of the two it lacks needs that
+    /// it does not have. `None` for a device in both.
+    pub fn family_shortfall(&self) -> Option<String> {
+        use core::fmt::Write;
+        let lacks: Vec<(GpuFamily, Vec<&str>)> = [
+            (GpuFamily::Metal3, &METAL3_NEEDS[..]),
+            (GpuFamily::Apple7, &APPLE7_NEEDS[..]),
+        ]
+        .into_iter()
+        .filter(|(family, _)| !self.supports_family(*family))
+        .map(|(family, needs)| {
+            let missing = needs
+                .iter()
+                .copied()
+                .filter(|need| self.gaps.iter().any(|gap| gap.capability == *need))
+                .collect();
+            (family, missing)
+        })
+        .collect();
+        if lacks.is_empty() {
+            return None;
+        }
+        let apple = [
+            GpuFamily::Apple6,
+            GpuFamily::Apple5,
+            GpuFamily::Apple4,
+            GpuFamily::Apple3,
+            GpuFamily::Apple2,
+            GpuFamily::Apple1,
+        ]
+        .into_iter()
+        .find(|family| self.supports_family(*family));
+        let mut line = String::new();
+        let _ = match apple {
+            Some(family) => write!(line, "{}: Metal device in {family:?} at most", self.name),
+            None => write!(line, "{}: Metal device in no Apple GPU family", self.name),
+        };
+        for (index, (family, missing)) in lacks.iter().enumerate() {
+            let _ = write!(
+                line,
+                "{} {family:?}",
+                if index == 0 { ", without" } else { " or" }
+            );
+            let _ = match missing.as_slice() {
+                // Apple7 lacks only Metal3.
+                [] => write!(line, " (needs {:?})", GpuFamily::Metal3),
+                missing => write!(line, " (no {})", missing.join(", ")),
+            };
+        }
+        Some(line)
+    }
+
+    /// Why the boot leaves a device in no Apple GPU family unused, in one
+    /// line naming what of Apple3 it lacks; `None` for a device in Apple3,
+    /// which every other Apple family here contains. Core Animation maps
+    /// the window server's two-plane framebuffers to a Metal format only on
+    /// an Apple3 device: on any other, the window server's Metal device
+    /// draws no desktop, a black screen under the cursor, and the first
+    /// pipeline reading the framebuffer is refused, which ends the window
+    /// server. Without the device macOS draws with the CPU.
+    pub fn no_apple_family(&self) -> Option<String> {
+        if self.supports_family(GpuFamily::Apple3) {
+            return None;
+        }
+        let missing: Vec<&str> = APPLE3_NEEDS
+            .iter()
+            .copied()
+            .filter(|need| self.gaps.iter().any(|gap| gap.capability == *need))
+            .collect();
+        let missing = if missing.is_empty() {
+            String::from("GPU family Apple3")
+        } else {
+            missing.join(", ")
+        };
+        Some(alloc::format!(
+            "{}: Metal device in no Apple GPU family (no {missing}); macOS draws its window \
+             server's framebuffers with Metal only on an Apple3 device, so this GPU's Metal \
+             device is not used and macOS draws without it",
+            self.name
+        ))
+    }
+
+    /// Whether framebuffer reads reach attachments of `samples` samples
+    /// per pixel: every count on a device with multisampled storage
+    /// images, one alone without them.
+    pub fn framebuffer_reads_at(&self, samples: u64) -> bool {
+        self.framebuffer_reads && (samples <= 1 || !self.single_sample_storage)
     }
 
     pub fn supports_family(&self, family: GpuFamily) -> bool {
@@ -582,7 +812,30 @@ struct Derivation<'a> {
     shaders: ShaderFeatures,
     api: ApiFeatures,
     gaps: Vec<Gap>,
+    /// Apple4 takes multisampled framebuffer reads ([`set_strict_families`]).
+    strict_families: bool,
 }
+
+/// Whether the boot asked for the strict Apple families
+/// (`--gpu-strict-families`): Apple4 then takes multisampled framebuffer
+/// reads, which a device without multisampled storage images (ANV on every
+/// Intel GPU) lacks, and such a device is in Apple3 at most, as before
+/// test 6.
+static STRICT_FAMILIES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Asks for the strict Apple families on every device derived after it.
+pub fn set_strict_families(strict: bool) {
+    STRICT_FAMILIES.store(strict, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the boot asked for the strict Apple families.
+pub fn strict_families() -> bool {
+    STRICT_FAMILIES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// The boot option that keeps a device without multisampled storage images
+/// out of Apple4 ([`set_strict_families`]).
+pub const STRICT_FAMILIES_OPTION: &str = "--gpu-strict-families";
 
 /// One requirement of a capability: the driver's part, the compiler's
 /// constructs and this layer's API path.
@@ -633,20 +886,32 @@ fn tessellation(features: &Features) -> Requirement {
     }
 }
 
-/// Whether shaders on `device` access storage copies of depth and stencil
-/// attachments, multisampled ones included, which image copies between
-/// depth or stencil aspects and color images fill.
-pub fn depth_stencil_copies(device: &PhysicalDevice) -> bool {
+/// Whether shaders on `device` access storage copies of single-sample depth
+/// and stencil attachments, which image copies between depth or stencil
+/// aspects and color images fill.
+pub fn single_sample_depth_stencil_copies(device: &PhysicalDevice) -> bool {
     let features = &device.features;
-    features.maintenance8
-        && features.shader_storage_image_multisample
-        && features.shader_storage_image_read_without_format
+    features.maintenance8 && features.shader_storage_image_read_without_format
+}
+
+/// Whether shaders on `device` access storage copies of depth and stencil
+/// attachments, multisampled ones included.
+pub fn depth_stencil_copies(device: &PhysicalDevice) -> bool {
+    single_sample_depth_stencil_copies(device) && device.features.shader_storage_image_multisample
 }
 
 /// Whether a fragment function on `device` can run the fragment tests
 /// itself: on storage copies of the attachments in its interlock section.
+/// A device without multisampled storage images (ANV on every Intel GPU)
+/// runs them for single-sample attachments alone: a pipeline that would
+/// test multisampled ones itself is refused
+/// ([`crate::metal::pipeline`]), as multisampled framebuffer reads are.
+/// Before test 5 such a device ran none, and RenderBox's
+/// `accumulator_coverage_fragment_depth`, which reads its color attachment
+/// and writes depth, was refused on dev64's Iris Xe in every boot: the
+/// Dock's icons, which RenderBox draws, stayed grey squares.
 pub fn fragment_tests(device: &PhysicalDevice) -> bool {
-    device.features.fragment_shader_pixel_interlock && depth_stencil_copies(device)
+    device.features.fragment_shader_pixel_interlock && single_sample_depth_stencil_copies(device)
 }
 
 impl Derivation<'_> {
@@ -766,12 +1031,20 @@ impl Derivation<'_> {
             features.fragment_shader_pixel_interlock,
             ShaderFeatures::RASTER_ORDER_GROUPS,
         ));
+        // A single-sample attachment is read and written through a 2D
+        // storage view, a multisampled one through a multisampled view,
+        // which only multisampled storage images give: without them the
+        // reads reach single-sample attachments alone.
         let framebuffer_reads = raster_order_groups
             && self.check(api(
                 "framebuffer reads",
-                features.dynamic_rendering_local_read && features.shader_storage_image_multisample,
+                features.dynamic_rendering_local_read,
                 ApiFeatures::EMPTY,
             ));
+        let single_sample_storage = !features.shader_storage_image_multisample;
+        if framebuffer_reads && single_sample_storage {
+            self.gap(MULTISAMPLED_FRAMEBUFFER_READS, Cause::Driver);
+        }
         // A stencil output without stencil export, or storage attachments
         // whose pipeline cannot test fragments first: the function tests
         // fragments on storage copies of the attachments, which image copies
@@ -1002,10 +1275,24 @@ impl Derivation<'_> {
             low_power: integrated,
             removable: self.platform.removable,
             has_unified_memory: integrated,
-            recommended_max_working_set_size: device
-                .memory
-                .device_local_budget()
-                .unwrap_or_else(|| device.memory.device_local_bytes()),
+            recommended_max_working_set_size: {
+                let heaps = device
+                    .memory
+                    .working_set_budget(self.platform.heaps, integrated)
+                    .unwrap_or_else(|| {
+                        device
+                            .memory
+                            .working_set_bytes(self.platform.heaps, integrated)
+                    });
+                // A GPU with a share of RAM: what the share backs, as the
+                // device budgets its allocations.
+                use crate::metal::device::share;
+                match share::budget(share::probe(), integrated).and_then(|budget| (budget.probe)())
+                {
+                    Some(state) => heaps.min(share::working_set(state)),
+                    None => heaps,
+                }
+            },
             limits: limits_out,
             argument_buffers_tier: argument_tier,
             read_write_texture_tier: read_write_tier,
@@ -1052,6 +1339,7 @@ impl Derivation<'_> {
             statistic_counters: statistics,
             memoryless_render_targets: true,
             framebuffer_reads,
+            single_sample_storage,
             fragment_tests,
             stencil_export: limits.stencil_export,
             stencil_follows_depth,
@@ -1118,13 +1406,13 @@ impl Derivation<'_> {
             .collect()
     }
 
-    /// Whether fragment functions may write attachments as storage in their
-    /// interlock section: framebuffer reads' requirements, unrecorded.
+    /// Whether fragment functions may write single-sample attachments as
+    /// storage in their interlock section: framebuffer reads' requirements,
+    /// unrecorded. Multisampled ones take multisampled storage images too.
     fn storage_attachments(&self) -> bool {
         let features = &self.device.features;
         features.fragment_shader_pixel_interlock
             && features.dynamic_rendering_local_read
-            && features.shader_storage_image_multisample
             && self.shaders.contains(ShaderFeatures::RASTER_ORDER_GROUPS)
     }
 
@@ -1253,8 +1541,10 @@ impl Derivation<'_> {
             .map(|raw| self.device.formats.get(raw))
             .filter(|raw| raw.optimal.contains(F::COLOR_ATTACHMENT | F::STORAGE_IMAGE));
         let raw_render = raw_support.is_some();
-        let raw_multisample =
-            raw_support.is_some_and(|raw| raw.sample_counts.contains(SampleCounts::C4));
+        // Multisampled raw texels are written through multisampled storage
+        // views.
+        let raw_multisample = features.shader_storage_image_multisample
+            && raw_support.is_some_and(|raw| raw.sample_counts.contains(SampleCounts::C4));
         let depth_stencil = !color
             && !description.view_only
             && raster
@@ -1591,7 +1881,7 @@ impl Derivation<'_> {
             && self.check_all(
                 "GPU family Metal3",
                 &[
-                    driver("mesh shaders", capabilities.supports_mesh_shaders),
+                    driver(METAL3_NEEDS[0], capabilities.supports_mesh_shaders),
                     driver("function pointers", capabilities.supports_function_pointers),
                     driver("dynamic libraries", capabilities.supports_dynamic_libraries),
                     api(
@@ -1616,6 +1906,17 @@ impl Derivation<'_> {
                         .contains(FormatCapabilities::READ | FormatCapabilities::FILTER)
                 })
         };
+        // A device without multisampled storage images renders the packed
+        // formats it cannot render itself through their raw texels in
+        // single-sample targets alone: unless the boot asks for the strict
+        // families, Apple1 takes them without multisampling there, and a
+        // multisampled texture of one is refused alone.
+        let relaxed = !self.strict_families && capabilities.single_sample_storage;
+        let packed_render = if relaxed {
+            FormatCapabilities::COLOR | FormatCapabilities::BLEND
+        } else {
+            render
+        };
         let packed16 = [
             PixelFormat::B5G6R5Unorm,
             PixelFormat::A1Bgr5Unorm,
@@ -1623,7 +1924,9 @@ impl Derivation<'_> {
             PixelFormat::Bgr5A1Unorm,
         ]
         .into_iter()
-        .all(|packed| format(packed, render | FormatCapabilities::FILTER));
+        .all(|packed| format(packed, packed_render | FormatCapabilities::FILTER));
+        // Framebuffer reads of single-sample attachments suffice: Core
+        // Animation's are of the window server's framebuffers, which are.
         let apple3 = mac2 && capabilities.framebuffer_reads;
         let apple1 = apple3
             && self.check_all(
@@ -1641,35 +1944,60 @@ impl Derivation<'_> {
             );
         // Apple4 to Apple7 add what the feature set tables give them below
         // ray tracing, which Metal leaves to `supportsRaytracing`.
+        // Tile functions access the imageblock of a multisampled pass as
+        // multisampled storage. A device without multisampled storage
+        // images is in Apple4 all the same unless the boot asks for the
+        // strict families ([`set_strict_families`]): its pipelines that
+        // would read a multisampled framebuffer or tile one are refused one
+        // by one ([`Capabilities::framebuffer_reads_at`]). RenderBox, which
+        // draws the Dock's icons, asks for Apple4, and on Intel without it
+        // drew them as blank squares in the Default icon style.
+        let imageblocks = shader(
+            "imageblocks and tile functions",
+            true,
+            ShaderFeatures::IMAGEBLOCKS,
+        );
+        let raster_order_groups = driver("raster order groups", capabilities.raster_order_groups);
+        let multisampled_reads = driver(
+            MULTISAMPLED_FRAMEBUFFER_READS,
+            !capabilities.single_sample_storage,
+        );
         let apple4 = apple2
-            && self.check_all(
-                "GPU family Apple4",
-                &[
-                    shader(
-                        "imageblocks and tile functions",
-                        true,
-                        ShaderFeatures::IMAGEBLOCKS,
-                    ),
-                    driver("raster order groups", capabilities.raster_order_groups),
-                ],
-            );
+            && if relaxed {
+                self.check_all("GPU family Apple4", &[imageblocks, raster_order_groups])
+            } else {
+                self.check_all(
+                    "GPU family Apple4",
+                    &[imageblocks, raster_order_groups, multisampled_reads],
+                )
+            };
         // Apple5's RG11B10 and RGB9E5 vertex formats are single words, which
         // vertex functions decode when the driver cannot fetch them
         // (`vertex::word_formats`).
+        // The stencil resolve that follows a min or max depth resolve
+        // resolves copies of the stencil's samples, which take multisampled
+        // storage images: a device without them is in Apple5 all the same
+        // unless the boot asks for the strict families, and a pass that
+        // asks for that resolve is refused alone ([`crate::metal::pass`]). RenderBox
+        // asks for Apple5 once Apple4 is claimed.
+        let stencil_resolve = driver(
+            "stencil resolve",
+            !capabilities.stencil_resolve_modes.is_empty(),
+        );
+        let stencil_follows_depth =
+            driver(STENCIL_FOLLOWS_DEPTH, capabilities.stencil_follows_depth);
         let apple5 = apple4
-            && self.check_all(
-                "GPU family Apple5",
-                &[
-                    driver(
-                        "stencil resolve",
-                        !capabilities.stencil_resolve_modes.is_empty(),
-                    ),
-                    driver(
-                        "stencil resolve following a min or max depth resolve",
-                        capabilities.stencil_follows_depth,
-                    ),
-                ],
-            );
+            && if relaxed {
+                self.check_all("GPU family Apple5", &[stencil_resolve])
+            } else {
+                self.check_all(
+                    "GPU family Apple5",
+                    &[stencil_resolve, stencil_follows_depth],
+                )
+            };
+        if relaxed && !capabilities.stencil_follows_depth {
+            self.gap(STENCIL_FOLLOWS_DEPTH, Cause::Driver);
+        }
         // NVIDIA's fragment shaders have no stencil output: functions that
         // write one run the fragment tests themselves.
         if !self.device.limits.stencil_export && !capabilities.fragment_tests {
@@ -1696,18 +2024,20 @@ impl Derivation<'_> {
                     driver("ASTC HDR sampling", readable(Compression::AstcHdr)),
                 ],
             );
+        // Apple7's own requirements are checked, and a lack recorded, on
+        // any Apple6 device, Metal3 or not, so the boot log can name them.
         let apple7 = apple6
-            && metal3
             && self.check_all(
                 "GPU family Apple7",
                 &[
-                    shader("simdgroup matrices", true, ShaderFeatures::SIMDGROUP_MATRIX),
+                    shader(APPLE7_NEEDS[0], true, ShaderFeatures::SIMDGROUP_MATRIX),
                     driver(
-                        "barycentric coordinates",
+                        APPLE7_NEEDS[1],
                         capabilities.supports_shader_barycentric_coordinates,
                     ),
                 ],
-            );
+            )
+            && metal3;
         self.gap("Apple GPU families from Apple8", Cause::AppleArchitecture);
         self.gap("GPU family Metal4", Cause::AppleArchitecture);
 

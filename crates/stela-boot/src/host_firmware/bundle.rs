@@ -22,6 +22,9 @@ use uefi::{
     proto::media::{file::Directory, fs::SimpleFileSystem},
 };
 
+/// More files than this for one device are logged as one line.
+const SUMMARIZED: usize = 16;
+
 /// The files read from the bundle, in the order of their regions.
 pub struct Bundled {
     bundle: Bundle<'static>,
@@ -165,8 +168,22 @@ fn load_from(
         bundle: parsed,
         record: Region::default(),
     };
+    // A device that may ask for many files (an AMD GPU amdgpu identifies by
+    // IP discovery) gets one line for the files read, not one each.
+    let many = |why: &str| {
+        selection
+            .wanted
+            .iter()
+            .filter(|(_, wanted)| wanted == why)
+            .count()
+            > SUMMARIZED
+    };
+    let mut summaries: Vec<(&str, usize, usize)> = Vec::new();
     let mut lacking = 0;
     let mut failed: Vec<&str> = Vec::new();
+    // Named by the manifest, and no such file on the volume: the USB lacks
+    // it, which `stela repair` puts right, rather than a read that failed.
+    let mut absent: Vec<&str> = Vec::new();
     for (artifact, why) in &selection.wanted {
         let Some(index) = bundled
             .bundle
@@ -185,15 +202,31 @@ fn load_from(
         let path = format!("{}/{}", bundle::DIRECTORY, object.path);
         let read = match open(root, &path) {
             Ok(Some(file)) => read_file(file, Some(object.length), MAX_IMAGE_BYTES),
-            Ok(None) => Err(stela_contracts::refuse!("the bundle names a missing file")),
+            Ok(None) => {
+                lacking += 1;
+                absent.push(artifact.sha256);
+                output::arguments(format_args!(
+                    "HOST FIRMWARE BUNDLE LACKS {} for {why}: the bundle names a missing file; \
+                     `stambha repair` writes it again\n",
+                    object.member
+                ));
+                continue;
+            }
             Err(error) => Err(error),
         };
         match read {
             Ok(region) => {
-                output::arguments(format_args!(
-                    "HOST FIRMWARE BUNDLE USE {} bytes={} for {why}\n",
-                    object.member, object.length
-                ));
+                if !many(why) {
+                    output::arguments(format_args!(
+                        "HOST FIRMWARE BUNDLE USE {} bytes={} for {why}\n",
+                        object.member, object.length
+                    ));
+                } else if let Some(summary) = summaries.iter_mut().find(|(seen, ..)| seen == why) {
+                    summary.1 += 1;
+                    summary.2 += object.length;
+                } else {
+                    summaries.push((why, 1, object.length));
+                }
                 bundled.selected.push(index);
                 bundled.regions.push(region);
             }
@@ -207,6 +240,11 @@ fn load_from(
             }
         }
     }
+    for (why, files, bytes) in summaries {
+        output::arguments(format_args!(
+            "HOST FIRMWARE BUNDLE USE {files} files bytes={bytes} for {why}\n"
+        ));
+    }
     let record = {
         let bundled = &bundled;
         bundle::held_record(&bundled.bundle, |sha256| {
@@ -216,6 +254,8 @@ fn load_from(
                 .any(|object| object.sha256 == sha256)
             {
                 Held::Read
+            } else if absent.contains(&sha256) {
+                Held::Missing
             } else if failed.contains(&sha256) {
                 Held::Failed
             } else if left

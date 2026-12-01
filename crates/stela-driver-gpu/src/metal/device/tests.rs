@@ -1090,6 +1090,42 @@ fn a_full_heap_is_not_out_of_memory() {
     );
 }
 
+/// A texture of an automatic heap takes a range an earlier texture may
+/// have left its bytes in, and is cleared as a new one is; a placement
+/// heap's texture aliases what its client placed there and is not.
+#[test]
+fn automatic_heap_textures_are_cleared_and_placed_ones_are_not() {
+    let mut device = device();
+    let descriptor = texture(PixelFormat::Rgba8Unorm, TextureUsage::SHADER_READ);
+    let answered = device.heap_texture_size_and_align(&descriptor).unwrap();
+    let heap = |device: &mut TestDevice, heap_type| {
+        device
+            .new_heap(&HeapDescriptor {
+                size: 2 * answered.size,
+                options: options(StorageMode::Private),
+                heap_type,
+                sparse_page_size: SparsePageSize::Size64,
+            })
+            .unwrap()
+    };
+    let automatic = heap(&mut device, HeapType::Automatic);
+    let first = device
+        .new_heap_texture(automatic, &descriptor, None)
+        .unwrap();
+    device.destroy_texture(first).unwrap();
+    device
+        .new_heap_texture(automatic, &descriptor, None)
+        .unwrap();
+    assert_eq!(device.backend().cleared.len(), 2);
+    assert_eq!(device.memory().heap_clears, 2);
+    let placement = heap(&mut device, HeapType::Placement);
+    device
+        .new_heap_texture(placement, &descriptor, Some(0))
+        .unwrap();
+    assert_eq!(device.backend().cleared.len(), 2);
+    assert_eq!(device.memory().heap_clears, 2);
+}
+
 fn color_targets() -> RenderTargets {
     let mut targets = RenderTargets::default();
     targets.color_attachments[0] = ColorAttachmentDescriptor {
@@ -1141,21 +1177,35 @@ fn pipelines_made_before_admission_compile_again_on_next_use() {
         let state = device.render_pipeline_state(id).unwrap();
         (state.id, state.pipeline.unwrap())
     };
-    let early = device.render_variant(state_id, [0, 1]).unwrap();
+    let early = device
+        .render_variant(state_id, [0, 1], PrimitiveTopologyClass::Unspecified)
+        .unwrap();
     device.admit_bicubic(vertex).unwrap();
     device.admit_bicubic(fragment).unwrap();
     device.outdate_pipelines(&[vertex, fragment]);
     assert!(device.render_pipeline_state(id).unwrap().outdated);
     let compiled = device.compiler.compiled.len();
-    let late = device.render_variant(state_id, [0; 2]).unwrap();
+    let late = device
+        .render_variant(state_id, [0; 2], PrimitiveTopologyClass::Unspecified)
+        .unwrap();
     assert_ne!(late, base);
-    assert_ne!(device.render_variant(state_id, [0, 1]).unwrap(), early);
+    assert_ne!(
+        device
+            .render_variant(state_id, [0, 1], PrimitiveTopologyClass::Unspecified)
+            .unwrap(),
+        early
+    );
     assert!(
         device.compiler.compiled[compiled..]
             .iter()
             .all(|stage| stage.bicubic_arguments)
     );
-    assert_eq!(device.render_variant(state_id, [0; 2]).unwrap(), late);
+    assert_eq!(
+        device
+            .render_variant(state_id, [0; 2], PrimitiveTopologyClass::Unspecified)
+            .unwrap(),
+        late
+    );
 }
 
 fn bicubic_request(vertex: FunctionId, fragment: FunctionId) -> RenderPipelineRequest {
@@ -1174,6 +1224,97 @@ fn bicubic_request(vertex: FunctionId, fragment: FunctionId) -> RenderPipelineRe
     }
 }
 
+/// A device that fixes each pipeline's topology class builds a variant of
+/// a pipeline without an input primitive topology for each class it draws,
+/// once; a device that does not, and a pipeline of a class, draw every
+/// primitive with the pipeline itself.
+#[test]
+fn fixed_class_devices_build_a_variant_per_drawn_class() {
+    use crate::metal::vulkan::PrimitiveTopology;
+    for unrestricted in [false, true] {
+        let mut backend = MockBackend::new();
+        if let Some(physical) = &mut backend.physical {
+            physical.features.dynamic_primitive_topology_unrestricted = unrestricted;
+        }
+        let mut device = device_on(backend);
+        let vertex = device.new_function(LIBRARY, "vertex", Some(&[])).unwrap();
+        let fragment = device.new_function(LIBRARY, "fragment", Some(&[])).unwrap();
+        for class in [
+            PrimitiveTopologyClass::Unspecified,
+            PrimitiveTopologyClass::Triangle,
+        ] {
+            let request = RenderPipelineRequest {
+                input_primitive_topology: class,
+                ..bicubic_request(vertex, fragment)
+            };
+            let id = device.new_render_pipeline(&request).unwrap();
+            let state = device.render_pipeline_state(id).unwrap();
+            let (state_id, base) = (state.id, state.pipeline.unwrap());
+            let variants = !unrestricted && class == PrimitiveTopologyClass::Unspecified;
+            assert_eq!(state.plan.topology_variants, variants);
+            let built = device.backend().graphics.len();
+            let points = device
+                .render_variant(state_id, [0; 2], PrimitiveTopologyClass::Point)
+                .unwrap();
+            let lines = device
+                .render_variant(state_id, [0; 2], PrimitiveTopologyClass::Line)
+                .unwrap();
+            if variants {
+                assert!(points != base && lines != base && points != lines);
+                let topologies: Vec<_> = device.backend().graphics[built..]
+                    .iter()
+                    .map(|info| info.topology)
+                    .collect();
+                assert_eq!(
+                    topologies,
+                    [PrimitiveTopology::PointList, PrimitiveTopology::LineList]
+                );
+                assert_eq!(
+                    device
+                        .render_variant(state_id, [0; 2], PrimitiveTopologyClass::Point)
+                        .unwrap(),
+                    points
+                );
+                assert_eq!(device.backend().graphics.len(), built + 2);
+            } else {
+                assert_eq!((points, lines), (base, base));
+                assert_eq!(device.backend().graphics.len(), built);
+            }
+            device.destroy_render_pipeline(id).unwrap();
+        }
+    }
+}
+
+/// GPU-resident commands bind no variants: a fixed-class device's
+/// indirect-bindable pipeline without an input primitive topology draws
+/// triangles alone there, which the device reports once.
+#[test]
+fn fixed_class_indirect_pipelines_draw_triangles_and_report_once() {
+    let mut backend = MockBackend::new();
+    let physical = backend.physical.as_mut().unwrap();
+    physical.features.dynamic_primitive_topology_unrestricted = false;
+    if physical.limits.generated_commands.is_none() {
+        return;
+    }
+    let mut device = device_on(backend);
+    let vertex = device.new_function(LIBRARY, "vertex", Some(&[])).unwrap();
+    let fragment = device.new_function(LIBRARY, "fragment", Some(&[])).unwrap();
+    let request = RenderPipelineRequest {
+        input_primitive_topology: PrimitiveTopologyClass::Unspecified,
+        support_indirect_command_buffers: true,
+        ..bicubic_request(vertex, fragment)
+    };
+    while device.take_unsupported().is_some() {}
+    for _ in 0..2 {
+        let id = device.new_render_pipeline(&request).unwrap();
+        let plan = &device.render_pipeline_state(id).unwrap().plan;
+        assert_eq!(plan.indirect_topology(), PrimitiveTopologyClass::Triangle);
+    }
+    let reported = device.take_unsupported().unwrap();
+    assert!(reported.starts_with("GPU-resident point and line draws"));
+    assert_eq!(device.take_unsupported(), None);
+}
+
 #[test]
 fn bicubic_render_variants_compile_once_per_sampler_mask() {
     let mut device = device();
@@ -1186,10 +1327,17 @@ fn bicubic_render_variants_compile_once_per_sampler_mask() {
     let (state_id, base) = (state.id, state.pipeline.unwrap());
     assert_eq!(state.bicubic, [0; 2]);
     // The pipeline's own mask is the pipeline.
-    assert_eq!(device.render_variant(state_id, [0; 2]).unwrap(), base);
+    assert_eq!(
+        device
+            .render_variant(state_id, [0; 2], PrimitiveTopologyClass::Unspecified)
+            .unwrap(),
+        base
+    );
 
     let compiled = device.compiler.compiled.len();
-    let variant = device.render_variant(state_id, [0, 1 << 2]).unwrap();
+    let variant = device
+        .render_variant(state_id, [0, 1 << 2], PrimitiveTopologyClass::Unspecified)
+        .unwrap();
     assert_ne!(variant, base);
     let stages: Vec<_> = device.compiler.compiled[compiled..]
         .iter()
@@ -1198,11 +1346,15 @@ fn bicubic_render_variants_compile_once_per_sampler_mask() {
     assert_eq!(stages, [0, 1 << 2]);
     // The variant compiles once; another mask is another variant.
     assert_eq!(
-        device.render_variant(state_id, [0, 1 << 2]).unwrap(),
+        device
+            .render_variant(state_id, [0, 1 << 2], PrimitiveTopologyClass::Unspecified)
+            .unwrap(),
         variant
     );
     assert_eq!(device.compiler.compiled.len(), compiled + 2);
-    let other = device.render_variant(state_id, [1, 1 << 2]).unwrap();
+    let other = device
+        .render_variant(state_id, [1, 1 << 2], PrimitiveTopologyClass::Unspecified)
+        .unwrap();
     assert!(other != variant && other != base);
     assert_eq!(device.compiler.compiled.len(), compiled + 4);
     device.destroy_render_pipeline(id).unwrap();
@@ -1601,12 +1753,15 @@ fn cache_header(vendor: u32, device: u32, uuid: [u8; 16]) -> Vec<u8> {
 fn archive_files_hold_pipelines_only_under_this_devices_header() {
     let mut device = device();
     let identity = device.backend().physical_device().identity.clone();
-    let (vendor, id, uuid) = (
+    let (vendor, id, driver_uuid) = (
         identity.vendor_id,
         identity.device_id,
         identity.pipeline_cache_uuid,
     );
+    let uuid = super::pipelines::archive_uuid(&driver_uuid);
     assert!(device.archive_header_matches(&cache_header(vendor, id, uuid)));
+    // The driver's own UUID is every Stela build's: another build's file.
+    assert!(!device.archive_header_matches(&cache_header(vendor, id, driver_uuid)));
     let mut other_uuid = uuid;
     other_uuid[15] ^= 1;
     assert!(!device.archive_header_matches(&cache_header(vendor, id, other_uuid)));
@@ -1620,6 +1775,31 @@ fn archive_files_hold_pipelines_only_under_this_devices_header() {
     assert!(!device.archive_header_matches(&short));
     assert!(!device.archive_header_matches(&cache_header(vendor, id, uuid)[..31]));
     assert!(!device.archive_header_matches(&[]));
+}
+
+#[test]
+fn archive_files_name_this_builds_uuid_and_the_driver_reads_its_own() {
+    let mut device = device();
+    let identity = device.backend().physical_device().identity.clone();
+    let driver = cache_header(
+        identity.vendor_id,
+        identity.device_id,
+        identity.pipeline_cache_uuid,
+    );
+    device.backend().cache_header = driver.clone();
+    let archive = device.new_archive(&[]).unwrap();
+    let data = device.archive_data(archive).unwrap();
+    let file = cache_header(
+        identity.vendor_id,
+        identity.device_id,
+        super::pipelines::archive_uuid(&identity.pipeline_cache_uuid),
+    );
+    assert_eq!(data[..32], file[..]);
+    assert!(device.archive_header_matches(&data));
+    device.new_archive(&data).unwrap();
+    let read = device.backend().cache_inputs.last().unwrap().clone();
+    assert_eq!(read[..32], driver[..], "the driver reads its own header");
+    assert_eq!(read[32..], data[32..]);
 }
 
 #[test]
@@ -3675,6 +3855,170 @@ fn a_device_out_of_memory_frees_at_once_what_work_in_flight_never_read() {
     complete(&mut device, running);
 }
 
+/// A device on an integrated GPU's share of RAM refuses an allocation
+/// the share would not hold, at its out-of-memory answer and with a note
+/// naming the share, before the driver's own allocation is asked: the
+/// share's state is what Linux holds of it, not the driver's budget.
+#[test]
+fn a_device_on_a_share_refuses_what_the_share_would_not_hold() {
+    use super::share::ShareState;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static HELD: AtomicU64 = AtomicU64::new(400 << 20);
+    fn state() -> Option<ShareState> {
+        Some(ShareState {
+            held: HELD.load(Ordering::Relaxed),
+            limit: 1024 << 20,
+        })
+    }
+    let mut device = device_on(MockBackend::new());
+    device.share_memory(state);
+    // 1024M less a 64M margin and Linux's 400M leave 560M, which holds
+    // 448M of the guest's at 1.25 bytes each: seven 64M textures.
+    let large = TextureDescriptor {
+        width: 4096,
+        height: 4096,
+        ..texture(PixelFormat::Rgba8Unorm, TextureUsage::SHADER_READ)
+    };
+    let mut textures = Vec::new();
+    for _ in 0..7 {
+        textures.push(device.new_texture(&large).unwrap());
+    }
+    assert_eq!(device.new_texture(&large), Err(Error::OutOfMemory));
+    assert_eq!(device.memory().out_of_memory, 1);
+    let note = device.take_memory_note().unwrap();
+    assert!(
+        note.ends_with("; the GPU's share of RAM: Linux holds 400M of 1024M"),
+        "{note}"
+    );
+    // Linux's own count decides too: with its pages near the limit even a
+    // small buffer is refused.
+    for texture in textures.drain(..) {
+        device.destroy_texture(texture).unwrap();
+    }
+    HELD.store(1000 << 20, Ordering::Relaxed);
+    assert_eq!(
+        device
+            .new_buffer(1 << 20, options(StorageMode::Private))
+            .err(),
+        Some(Error::OutOfMemory)
+    );
+    HELD.store(400 << 20, Ordering::Relaxed);
+    device
+        .new_buffer(1 << 20, options(StorageMode::Private))
+        .unwrap();
+}
+
+/// A device on a share that would refuse an allocation while released
+/// memory waits for the GPU's work in flight waits for that work, retires
+/// it and makes the allocation, with a note of its own, where it refused
+/// it as out of memory: a burst a frame ahead of the GPU (Setup's glass UI
+/// on a Vega 7, ten command buffers behind) failed WindowServer's commit.
+/// What the share would not hold with nothing in flight is still refused,
+/// with no wait.
+#[test]
+fn a_device_short_of_memory_waits_for_the_work_in_flight_before_it_refuses() {
+    use super::reclaim::RETIRE_WAIT_NS;
+    use super::share::ShareState;
+    fn state() -> Option<ShareState> {
+        Some(ShareState {
+            held: 400 << 20,
+            limit: 1024 << 20,
+        })
+    }
+    let mut backend = MockBackend::new();
+    backend.finish_on_wait = true;
+    let mut device = device_on(backend);
+    device.share_memory(state);
+    // 1024M less a 64M margin and Linux's 400M hold 448M of the guest's at
+    // 1.25 bytes each: seven 64M buffers.
+    let private = options(StorageMode::Private);
+    let mut buffers: Vec<_> = (0..7)
+        .map(|_| device.new_buffer(64 << 20, private).unwrap())
+        .collect();
+    assert_eq!(
+        device.new_buffer(64 << 20, private).err(),
+        Some(Error::OutOfMemory)
+    );
+    assert!(device.backend().waits.is_empty(), "nothing was in flight");
+    while device.take_memory_note().is_some() {}
+    // Two released while work that may read them runs wait for it.
+    let running = submit(&mut device);
+    for buffer in buffers.drain(..2) {
+        device.destroy_buffer(buffer).unwrap();
+    }
+    assert_eq!(device.memory().deferred_bytes, 128 << 20);
+    buffers.push(device.new_buffer(64 << 20, private).unwrap());
+    let timeline = device.timeline;
+    assert_eq!(
+        device.backend().waits,
+        [(timeline, running, RETIRE_WAIT_NS)]
+    );
+    assert_eq!(device.completed_serial(), running);
+    assert_eq!(device.memory().deferred_bytes, 0);
+    assert_eq!(device.out_of_memory_averted(), 1);
+    let note = device.take_memory_note().unwrap();
+    assert!(
+        note.starts_with("OUT OF MEMORY AVERTED 1: ")
+            && note.contains(
+                " was made once the GPU finished 1 command buffers, whose retirement freed 128M"
+            )
+            && note.ends_with("; the GPU's share of RAM: Linux holds 400M of 1024M"),
+        "{note}"
+    );
+    // One more fits beside the six; past it the share refuses, with nothing
+    // in flight to wait for.
+    buffers.push(device.new_buffer(64 << 20, private).unwrap());
+    assert_eq!(
+        device.new_buffer(64 << 20, private).err(),
+        Some(Error::OutOfMemory)
+    );
+    assert_eq!(device.backend().waits.len(), 1);
+    assert_eq!(device.out_of_memory_averted(), 1);
+}
+
+/// Work in flight that does not finish within the wait leaves the
+/// allocation refused, as before; once it completes the memory is free.
+#[test]
+fn a_device_whose_work_in_flight_runs_on_refuses_after_its_wait() {
+    use super::reclaim::RETIRE_WAIT_NS;
+    use super::share::ShareState;
+    fn state() -> Option<ShareState> {
+        Some(ShareState {
+            held: 400 << 20,
+            limit: 1024 << 20,
+        })
+    }
+    let mut device = device_on(MockBackend::new());
+    device.share_memory(state);
+    let private = options(StorageMode::Private);
+    let mut buffers: Vec<_> = (0..7)
+        .map(|_| device.new_buffer(64 << 20, private).unwrap())
+        .collect();
+    let running = submit(&mut device);
+    for buffer in buffers.drain(..2) {
+        device.destroy_buffer(buffer).unwrap();
+    }
+    assert_eq!(
+        device.new_buffer(64 << 20, private).err(),
+        Some(Error::OutOfMemory)
+    );
+    let timeline = device.timeline;
+    assert_eq!(
+        device.backend().waits,
+        [(timeline, running, RETIRE_WAIT_NS)]
+    );
+    assert_eq!(device.memory().deferred_bytes, 128 << 20);
+    assert_eq!(device.out_of_memory_averted(), 0);
+    let note = device.take_memory_note().unwrap();
+    assert!(
+        note.starts_with("OUT OF MEMORY 1: ") && note.contains("it kept nothing to free;"),
+        "{note}"
+    );
+    complete(&mut device, running);
+    assert_eq!(device.memory().deferred_bytes, 0);
+    device.new_buffer(64 << 20, private).unwrap();
+}
+
 /// A test build's cap makes the device's allocations run out of memory at
 /// that many bytes held, with the same freeing and the same notes as a
 /// driver that is full.
@@ -4447,7 +4791,7 @@ fn completion_query_pools_reuse_two_slots_after_retirement() {
     };
     assert_eq!(public_info.count, 17);
     assert_eq!(first_info.query_type, QueryType::Timestamp);
-    assert_eq!(first_info.count, 32);
+    assert_eq!(first_info.count, 64);
     assert_eq!(second_info, first_info);
     let (public_pool, first_pool, second_pool) = (*public_pool, *first_pool, *second_pool);
     assert_ne!(first_pool, second_pool);
@@ -4455,8 +4799,8 @@ fn completion_query_pools_reuse_two_slots_after_retirement() {
         backend.query_resets,
         [
             (public_pool, 0, 17),
-            (first_pool, 0, 32),
-            (second_pool, 0, 32)
+            (first_pool, 0, 64),
+            (second_pool, 0, 64)
         ]
     );
     assert!(backend.query_reads.is_empty());
@@ -4465,7 +4809,7 @@ fn completion_query_pools_reuse_two_slots_after_retirement() {
     complete(&mut device, first);
     assert_eq!(device.command_buffer_times(first), Ok([0, 10]));
     assert_eq!(device.backend().query_reads, [(first_pool, 0, 2)]);
-    assert_eq!(device.backend().query_resets[3..], [(first_pool, 0, 32)]);
+    assert_eq!(device.backend().query_resets[3..], [(first_pool, 0, 64)]);
 
     let third = submit(&mut device);
     let backend = device.backend();
@@ -4487,9 +4831,9 @@ fn completion_query_pools_reuse_two_slots_after_retirement() {
     assert_eq!(
         device.backend().query_resets[3..],
         [
-            (first_pool, 0, 32),
-            (second_pool, 0, 32),
-            (first_pool, 0, 32)
+            (first_pool, 0, 64),
+            (second_pool, 0, 64),
+            (first_pool, 0, 64)
         ]
     );
 }
@@ -4544,14 +4888,14 @@ fn failed_completion_preparation_preserves_pending_texture_uploads() {
     assert_eq!(device.commit(commands), Err(Error::OutOfMemory));
     assert_eq!(device.backend().next, created + 1);
     let pool = device.backend().query_pools[0].0;
-    assert_eq!(device.backend().query_resets, [(pool, 0, 32)]);
+    assert_eq!(device.backend().query_resets, [(pool, 0, 64)]);
     assert!(device.backend().submissions.is_empty());
 
     let commands = encode(&mut device);
     let serial = device.commit(commands).unwrap();
     assert_eq!(serial, 1);
     assert_eq!(device.backend().next, created + 1);
-    assert_eq!(device.backend().query_resets, [(pool, 0, 32)]);
+    assert_eq!(device.backend().query_resets, [(pool, 0, 64)]);
     let submitted = &device.backend().submissions[0][0].commands;
     assert!(matches!(submitted[1], Command::CopyBufferToImage { .. }));
     assert!(matches!(
@@ -4561,7 +4905,7 @@ fn failed_completion_preparation_preserves_pending_texture_uploads() {
     complete(&mut device, serial);
     assert_eq!(
         device.backend().query_resets,
-        [(pool, 0, 32), (pool, 0, 32)]
+        [(pool, 0, 64), (pool, 0, 64)]
     );
 }
 
@@ -4627,6 +4971,55 @@ fn imported_memory_stays_until_the_gpu_is_done_with_it() {
     assert!(device.backend().imports.is_empty());
     assert_eq!(device.retired(), Some(token));
     assert_eq!(device.retired(), None);
+}
+
+/// An app's no-copy bytes within a page, as Espresso's 16-byte buffers 8
+/// bytes into one, start their buffer that far into the imported pages:
+/// its `VkBuffer` at the driver's alignment below the bytes, the commands'
+/// offset and the buffer's address at them. A texture over it is refused,
+/// and the pages stay the import's until the GPU is done with them.
+#[test]
+fn no_copy_bytes_within_a_page_start_their_buffer_there() {
+    let mut device = device();
+    let token = core::num::NonZeroU64::new(13).unwrap();
+    let ranges = [stela_contracts::gate::MemoryRange {
+        address: 0x8_0000_0000,
+        bytes: 16384,
+    }];
+    let memory = device.import_memory(&ranges, token).unwrap();
+    assert_eq!(
+        device.new_imported_buffer_at(memory, 16380, 16, options(StorageMode::Shared)),
+        Err(Error::Invalid("the buffer is longer than its memory"))
+    );
+    let buffer = device
+        .new_imported_buffer_at(memory, 0x3f58, 16, options(StorageMode::Shared))
+        .unwrap();
+    let bound = device.buffer(buffer).unwrap();
+    // The fixture aligns buffers to 256 bytes and answers a placed buffer's
+    // address as its id above its offset.
+    assert_eq!((bound.offset, bound.length), (0x58, 16));
+    assert_eq!(bound.address & 0xffff_ffff, 0x3f58);
+    assert_eq!(device.buffer_memory(buffer).unwrap().1, 0x3f58);
+    assert_eq!(device.current_allocated_size(), 16384);
+
+    let mut descriptor = texture(PixelFormat::R32Float, TextureUsage::SHADER_READ);
+    descriptor.texture_type = TextureType::TextureBuffer;
+    descriptor.width = 4;
+    descriptor.height = 1;
+    descriptor.options = options(StorageMode::Shared);
+    assert_eq!(
+        device.new_texture_from_buffer(buffer, &descriptor, 0, 16),
+        Err(Error::Invalid(
+            "textures over a no-copy buffer at an address a buffer cannot start at"
+        ))
+    );
+
+    let serial = submit(&mut device);
+    device.destroy_buffer(buffer).unwrap();
+    assert_eq!(device.retired(), None);
+    complete(&mut device, serial);
+    assert_eq!(device.current_allocated_size(), 0);
+    assert_eq!(device.retired(), Some(token));
 }
 
 #[test]
@@ -5519,6 +5912,137 @@ fn a_submission_the_driver_refuses_fails_only_its_command_buffer() {
 }
 
 #[test]
+fn an_unsignaled_oom_submission_fails_only_its_command_buffer() {
+    let mut device = device_on(MockBackend::new());
+    let event = device.new_event().unwrap();
+    let semaphore = device.event_semaphore(event).unwrap();
+    // ANV's execbuf returns OOM without making the submission's signals.
+    device.backend().submit_error = Some(Error::OutOfMemory);
+    let mut commands = device.new_command_buffer();
+    commands
+        .encode_signal_event(&mut device.resolver(), semaphore, 3)
+        .unwrap();
+    assert_eq!(device.commit_for(1, commands), Err(Error::OutOfMemory));
+    let serial = device.submitted_serial();
+    assert!(!device.is_lost(), "an allocation failure is not a loss");
+    assert!(
+        !device.backend().promised.contains_key(&semaphore.0),
+        "ANV made no signal the mock could finish"
+    );
+    assert_eq!(
+        device.signaled_value(event),
+        Ok(3),
+        "its event is reached without a driver signal"
+    );
+    assert_eq!(device.submit_failed_for(1), serial);
+    assert_eq!(device.poll(), Ok(serial), "its completion ends locally");
+    assert_eq!(
+        device.take_submit_failure(1, serial),
+        Some(Error::OutOfMemory)
+    );
+    assert_eq!(device.take_submit_failure(1, serial), None, "answered once");
+    // The device goes on.
+    let next = device.commit_for(1, device.new_command_buffer()).unwrap();
+    device.backend().finish();
+    assert_eq!(device.poll(), Ok(next));
+}
+
+#[test]
+fn an_oom_after_earlier_segments_submitted_keeps_the_flight_pinned() {
+    use EventStep::{Signal, Wait};
+    let mut device = device_on(MockBackend::new());
+    let (ids, e) = new_events(&mut device, 2);
+    // Its first segment reaches the GPU; the wait holds the rest.
+    let serial = commit_events(
+        &mut device,
+        &e,
+        [1, 1],
+        &[Signal(1, 1), Wait(0, 1), Signal(1, 2)],
+    );
+    assert_eq!(device.backend().submissions.len(), 1);
+    assert_eq!(device.freeable(), serial - 1);
+    // Releasing the wait submits the refused tail. ANV returns OOM without
+    // signaling it, as it did in the boot that lost the i915 context.
+    device.backend().submit_error = Some(Error::OutOfMemory);
+    assert_eq!(
+        device.set_signaled_value(ids[0], 1),
+        Err(Error::OutOfMemory)
+    );
+    assert!(!device.is_lost(), "an allocation failure is not a loss");
+    assert_eq!(
+        device.freeable(),
+        serial - 1,
+        "the first segment still reads what the failed one released"
+    );
+    assert_eq!(device.submit_failed_for(1), serial);
+    assert_eq!(
+        device.backend().submissions.len(),
+        1,
+        "the refused tail never reached the GPU"
+    );
+    device.backend().submit_error = None;
+    device.backend().finish();
+    assert_eq!(device.poll(), Ok(serial), "the submitted part completes");
+    assert_eq!(device.freeable(), serial, "only now may it be freed");
+    assert_eq!(
+        device.signaled_value(ids[1]),
+        Ok(2),
+        "waiters on the failed command buffer still wake"
+    );
+    assert_eq!(
+        device.take_submit_failure(1, serial),
+        Some(Error::OutOfMemory)
+    );
+}
+
+#[test]
+fn a_refused_tail_signal_reaches_the_gpu_when_its_flight_completes() {
+    use EventStep::{Signal, Wait};
+    let mut device = device_on(MockBackend::new());
+    let (ids, e) = new_events(&mut device, 2);
+    // One segment reaches the GPU, then the tail waiting on e0 is refused.
+    let serial = commit_events(
+        &mut device,
+        &e,
+        [1, 1],
+        &[Signal(1, 1), Wait(0, 1), Signal(1, 2)],
+    );
+    assert_eq!(device.backend().submissions.len(), 1);
+    device.backend().submit_error = Some(Error::OutOfMemory);
+    assert_eq!(
+        device.set_signaled_value(ids[0], 1),
+        Err(Error::OutOfMemory)
+    );
+    // ANV made no signal for the refused tail, so a later GPU wait still
+    // needs one when this flight really completes.
+    assert_eq!(device.backend().promised.get(&e[1].0), Some(&1));
+    assert_eq!(
+        device.backend().semaphores.get(&e[1].0),
+        Some(&0),
+        "the first segment has not completed yet"
+    );
+    let waiting = commit_events(&mut device, &e, [1, 1], &[Wait(1, 2)]);
+    assert!(
+        device.backend().unpromised.contains(&(e[1], 2)),
+        "the wait has no driver signal yet"
+    );
+    assert_eq!(device.backend().semaphores.get(&e[1].0), Some(&0));
+    device.backend().finish();
+    assert_eq!(device.poll(), Ok(waiting));
+    assert_eq!(
+        device.backend().semaphores.get(&e[1].0),
+        Some(&2),
+        "Stela made the signal ANV never made"
+    );
+    assert_eq!(device.signaled_value(ids[1]), Ok(2));
+    assert_eq!(device.poll(), Ok(waiting));
+    assert_eq!(
+        device.take_submit_failure(1, serial),
+        Some(Error::OutOfMemory)
+    );
+}
+
+#[test]
 fn a_refusal_no_command_buffer_takes_is_forgotten_once_nothing_is_in_flight() {
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU32, Ordering};
@@ -5952,4 +6476,44 @@ fn held_work_of_another_connection_keeps_no_memory() {
     device.set_signaled_value(event, 1).unwrap();
     device.backend().finish();
     device.poll().unwrap();
+}
+
+/// An integrated GPU's note says its memory is the GPU's share of RAM and
+/// ends with what Linux holds of it; with no share, that it is system
+/// memory from Stela's heap, which a log of a heap that ran out is read
+/// against.
+#[test]
+fn an_integrated_gpus_memory_note_names_where_its_memory_comes_from() {
+    use super::share::ShareState;
+    fn state() -> Option<ShareState> {
+        Some(ShareState {
+            held: 480 << 20,
+            limit: 2560 << 20,
+        })
+    }
+    let integrated = || {
+        let mut backend = MockBackend::new();
+        backend.physical.as_mut().unwrap().identity.device_type =
+            crate::metal::vulkan::PhysicalDeviceType::IntegratedGpu;
+        device_on(backend)
+    };
+    let mut device = integrated();
+    device.share_memory(state);
+    device.note_memory_step();
+    let first = device.take_memory_note().unwrap();
+    assert!(
+        first.starts_with("SHARED MEMORY (the GPU's share of RAM) holds 0M of the "),
+        "{first}"
+    );
+    assert!(
+        first.ends_with("; the GPU's share of RAM: Linux holds 480M of 2560M"),
+        "{first}"
+    );
+    let mut device = integrated();
+    device.note_memory_step();
+    let first = device.take_memory_note().unwrap();
+    assert!(
+        first.starts_with("SHARED MEMORY (system memory from Stela's heap) holds 0M of the "),
+        "{first}"
+    );
 }

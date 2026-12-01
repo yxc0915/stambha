@@ -187,23 +187,146 @@ fn a_lost_device_reopens_once_its_last_connection_closes() {
         PREPARED.fetch_add(1, Ordering::Relaxed);
     }));
     let first = connect(&mut service);
-    let second = connect(&mut service);
     cpu_buffer(&mut service, first, 4096, StorageMode::Shared);
     service.device().mark_lost();
-    assert_eq!(
-        service.connect().unwrap_err().status,
-        Status::DeviceLost,
-        "new clients wait while a connection holds an object of the lost device"
-    );
-    service.disconnect(second).unwrap();
-    assert_eq!(REOPENED.load(Ordering::Relaxed), 0);
     service.disconnect(first).unwrap();
     assert_eq!(REOPENED.load(Ordering::Relaxed), 1);
     assert_eq!(PREPARED.load(Ordering::Relaxed), 1);
     assert!(!service.device().is_lost());
+    // Nothing held an object at the reopen, so nothing says so.
+    assert!(service.refused.is_empty(), "{:?}", service.refused);
     let next = connect(&mut service);
     cpu_buffer(&mut service, next, 4096, StorageMode::Shared);
     assert_eq!(service.device().current_allocated_size(), 4096);
+}
+
+/// A connection of the lost epoch that keeps its objects, as MGKFN's setup
+/// screen kept 47 of a lost Iris Xe, no longer keeps every later client
+/// from the GPU: the next client reopens the device, the old connection's
+/// objects stay with the lost device, its calls but releases are refused,
+/// and its releases and close leave the reopened device untouched.
+#[test]
+fn a_lost_device_reopens_while_a_connection_still_holds_its_objects() {
+    let mut service = service().with_reopen(Box::new(|| Ok(device_on(MockBackend::new()))));
+    let held = connect(&mut service);
+    let kept = cpu_buffer(&mut service, held, 4096, StorageMode::Shared);
+    cpu_buffer(&mut service, held, 8192, StorageMode::Shared);
+    service.device().mark_lost();
+    let next = connect(&mut service);
+    assert!(!service.device().is_lost());
+    let refused = core::mem::take(&mut service.refused);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(
+        refused[0].starts_with("the lost device reopened while 1 connections of its epoch hold "),
+        "{refused:?}"
+    );
+    cpu_buffer(&mut service, next, 4096, StorageMode::Shared);
+    assert_eq!(service.device().current_allocated_size(), 4096);
+    // The old connection is refused, and its release lets go of the handle
+    // alone.
+    assert_eq!(
+        status(call::<_, Handle>(
+            &mut service,
+            held,
+            Operation::NewEvent,
+            &Empty {},
+            &mut Memory::default()
+        )),
+        Status::DeviceLost
+    );
+    assert_eq!(
+        status(call::<_, Empty>(
+            &mut service,
+            held,
+            Operation::Release,
+            &Handle {
+                handle: kept.handle
+            },
+            &mut Memory::default()
+        )),
+        Status::Ok
+    );
+    service.disconnect(held).unwrap();
+    assert!(!service.device().is_lost());
+    assert_eq!(service.device().current_allocated_size(), 4096);
+}
+
+/// While the platform says a reopen must wait, as while a kernel driver
+/// still resets the GPU, no new device is opened and the lost one stays;
+/// each connection or close that asked says why, and none counts as a
+/// reopen that failed. The first ask after the wait reopens.
+#[test]
+fn a_lost_device_waits_to_reopen_while_the_platform_holds_it() {
+    static REOPENED: AtomicUsize = AtomicUsize::new(0);
+    static WAITS: AtomicUsize = AtomicUsize::new(2);
+    let mut service = service()
+        .with_reopen(Box::new(|| {
+            REOPENED.fetch_add(1, Ordering::Relaxed);
+            Ok(device_on(MockBackend::new()))
+        }))
+        .with_reopen_wait(Box::new(|| {
+            (WAITS.load(Ordering::Relaxed) > 0).then(|| {
+                WAITS.fetch_sub(1, Ordering::Relaxed);
+                "its kernel driver is still resetting the GPU"
+            })
+        }));
+    let held = connect(&mut service);
+    service.device().mark_lost();
+    service.disconnect(held).unwrap();
+    assert_eq!(REOPENED.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        service.connect().unwrap_err().status,
+        Status::DeviceLost,
+        "a client waits with the lost device while the reopen waits"
+    );
+    assert_eq!(REOPENED.load(Ordering::Relaxed), 0);
+    assert!(service.device().is_lost());
+    let refused = core::mem::take(&mut service.refused);
+    assert_eq!(refused.len(), 2);
+    assert!(refused.iter().all(|reason| reason
+        == "the lost device waits to reopen: its kernel driver is still resetting the GPU"));
+    // The wait ended: the next client gets a new device.
+    let next = connect(&mut service);
+    assert_eq!(REOPENED.load(Ordering::Relaxed), 1);
+    assert!(!service.device().is_lost());
+    cpu_buffer(&mut service, next, 4096, StorageMode::Shared);
+}
+
+/// A reopen that waited and then failed spans from the first wait: the
+/// platform ends a session no GPU serves no later for the wait, and a wait
+/// alone is no failure.
+#[test]
+fn failures_after_a_wait_span_from_the_wait() {
+    fn clock() -> u64 {
+        static NOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        NOW.fetch_add(1000, Ordering::Relaxed)
+    }
+    static WAITS: AtomicUsize = AtomicUsize::new(2);
+    let mut service = service()
+        .with_reopen(Box::new(|| Err(Error::Unsupported("still resetting"))))
+        .with_reopen_wait(Box::new(|| {
+            (WAITS.load(Ordering::Relaxed) > 0).then(|| {
+                WAITS.fetch_sub(1, Ordering::Relaxed);
+                "its kernel driver is still resetting the GPU"
+            })
+        }));
+    service.device().set_clock(clock);
+    let held = connect(&mut service);
+    service.device().mark_lost();
+    // Two waits: no failure yet.
+    service.disconnect(held).unwrap();
+    assert!(service.connect().is_err());
+    assert_eq!(service.loss().failed_reopens, 0);
+    // The first failure already spans the wait: the clock was read at
+    // each wait and at the failure.
+    assert!(service.connect().is_err());
+    let first = service.loss();
+    assert_eq!(first.failed_reopens, 1);
+    assert!(first.failing_ticks >= 2000, "{first:?}");
+    assert!(service.connect().is_err());
+    let second = service.loss();
+    assert_eq!(second.failed_reopens, 2);
+    assert!(second.failing_ticks > first.failing_ticks, "{second:?}");
 }
 
 /// Why a lost device did not come back is reported by the connections
@@ -302,6 +425,150 @@ fn a_reopened_device_retires_the_lost_one() {
 #[test]
 fn a_reopened_device_keeps_the_lost_one_when_asked() {
     assert_eq!(lost_backend_after_reopen(true), (0, 2));
+}
+
+/// A reopened device of a driver that keeps its lost devices serves only
+/// once an empty submission on it signaled ([`Service::check_reopened`]):
+/// until then each client that asks waits, and none counts as a failure.
+#[test]
+fn a_reopened_device_serves_once_its_first_submission_signals() {
+    fn clock() -> u64 {
+        static NOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        NOW.fetch_add(1000, Ordering::Relaxed)
+    }
+    let mut service = service()
+        .with_reopen(Box::new(|| Ok(device_on(MockBackend::new()))))
+        .keep_lost_devices()
+        .check_reopened(1_000_000);
+    service.device().set_clock(clock);
+    let held = connect(&mut service);
+    service.device().mark_lost();
+    service.disconnect(held).unwrap();
+    assert!(
+        service.device().is_lost(),
+        "its first submission has not signaled"
+    );
+    assert_eq!(service.connect().unwrap_err().status, Status::DeviceLost);
+    assert_eq!(service.loss().failed_reopens, 0);
+    let refused = core::mem::take(&mut service.refused);
+    assert_eq!(refused.len(), 2);
+    assert!(refused.iter().all(|reason| reason
+        == "the lost device waits to reopen: the reopened device's first submission has not \
+            signaled yet"));
+    let probing = service.probing.as_mut().unwrap();
+    let semaphore = probing.semaphore;
+    assert_eq!(probing.device.backend().submissions.len(), 1);
+    crate::metal::vulkan::backend::Backend::signal_semaphore(
+        probing.device.backend(),
+        semaphore,
+        1,
+    )
+    .unwrap();
+    let next = connect(&mut service);
+    assert!(!service.device().is_lost());
+    assert!(service.probing.is_none());
+    cpu_buffer(&mut service, next, 4096, StorageMode::Shared);
+}
+
+/// A driver that checks a reopened device's first submission but releases
+/// lost devices (ANV's): the lost device retires once the reopened one
+/// serves, and none is kept.
+#[test]
+fn a_checked_reopen_retires_the_lost_device_once_it_serves() {
+    let mut service = service()
+        .with_reopen(Box::new(|| Ok(device_on(MockBackend::new()))))
+        .check_reopened(u64::MAX);
+    let held = connect(&mut service);
+    service.device().mark_lost();
+    service.disconnect(held).unwrap();
+    assert!(
+        service.device().is_lost(),
+        "its first submission has not signaled"
+    );
+    assert_eq!(service.retiring_devices(), 0);
+    let probing = service.probing.as_mut().unwrap();
+    let semaphore = probing.semaphore;
+    crate::metal::vulkan::backend::Backend::signal_semaphore(
+        probing.device.backend(),
+        semaphore,
+        1,
+    )
+    .unwrap();
+    let next = connect(&mut service);
+    assert!(!service.device().is_lost());
+    assert_eq!(service.retiring_devices(), 1, "the lost device retires");
+    service.disconnect(next).unwrap();
+}
+
+/// A reopened device whose first submission does not signal in its bound,
+/// as one whose GPU hangs again, fails the reopen; the next client tries a
+/// new one.
+#[test]
+fn a_reopened_device_whose_first_submission_hangs_fails_the_reopen() {
+    fn clock() -> u64 {
+        static NOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        NOW.fetch_add(1000, Ordering::Relaxed)
+    }
+    static REOPENED: AtomicUsize = AtomicUsize::new(0);
+    let mut service = service()
+        .with_reopen(Box::new(|| {
+            REOPENED.fetch_add(1, Ordering::Relaxed);
+            Ok(device_on(MockBackend::new()))
+        }))
+        .keep_lost_devices()
+        .check_reopened(1500);
+    service.device().set_clock(clock);
+    let held = connect(&mut service);
+    service.device().mark_lost();
+    // Submitted and looked at within the bound: it waits.
+    service.disconnect(held).unwrap();
+    assert_eq!(service.loss().failed_reopens, 0);
+    // Past it: the reopen failed.
+    assert!(service.connect().is_err());
+    let loss = service.loss();
+    assert_eq!(loss.failed_reopens, 1);
+    assert!(service.device().is_lost());
+    assert!(service.probing.is_none());
+    assert!(service.refused.last().unwrap().starts_with(REOPEN_FAILED));
+    assert!(
+        loss.error.unwrap().contains("did not signal in time"),
+        "the failure names the hang"
+    );
+    assert_eq!(REOPENED.load(Ordering::Relaxed), 1);
+    // The next client reopens again.
+    assert!(service.connect().is_err());
+    assert_eq!(REOPENED.load(Ordering::Relaxed), 2);
+}
+
+/// A reopened device whose first submission the kernel driver refused
+/// fails the reopen with that error.
+#[test]
+fn a_reopened_device_whose_first_submission_is_refused_fails_the_reopen() {
+    let mut service = service()
+        .with_reopen(Box::new(|| {
+            let mut backend = MockBackend::new();
+            backend.refuse_next = Some(Error::DeviceLost);
+            Ok(device_on(backend))
+        }))
+        .keep_lost_devices()
+        .check_reopened(u64::MAX);
+    let held = connect(&mut service);
+    service.device().mark_lost();
+    service.disconnect(held).unwrap();
+    assert_eq!(service.loss().failed_reopens, 0);
+    let probing = service.probing.as_mut().unwrap();
+    let semaphore = probing.semaphore;
+    crate::metal::vulkan::backend::Backend::signal_semaphore(
+        probing.device.backend(),
+        semaphore,
+        1,
+    )
+    .unwrap();
+    assert!(service.connect().is_err());
+    let loss = service.loss();
+    assert_eq!(loss.failed_reopens, 1);
+    assert_eq!(loss.error.as_deref(), Some("DeviceLost"));
+    assert!(service.probing.is_none());
 }
 
 #[test]
@@ -412,6 +679,11 @@ fn an_unproven_replaced_device_is_dropped_at_its_step() {
     service.device().mark_lost();
     service.disconnect(first).unwrap();
     assert_eq!(service.retiring_devices(), 1);
+    assert_eq!(service.memory().lost.retiring, 1);
+    assert_eq!(service.memory().lost.kept, 0);
     connect(&mut service);
     assert_eq!(service.retiring_devices(), 0);
+    // The platform's memory line says it was let go with its memory kept.
+    let lost = service.memory().lost;
+    assert_eq!((lost.retiring, lost.kept), (0, 1));
 }
