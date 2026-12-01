@@ -1308,7 +1308,25 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
         loaded_source.as_ref(),
         tree,
     );
-    if let Some((transport, (apertures, vector))) = hosted_reims.zip(reims) {
+    if let Some((mut transport, (apertures, vector))) = hosted_reims.zip(reims) {
+        let fixed_reims_host = direct_reims_region.then_some(handoff.hosted_reims_region.physical);
+        let dram_ranges: alloc::vec::Vec<(u64, u64, u64)> = worker_ram
+            .iter()
+            .filter(|range| Some(range.host) != fixed_reims_host)
+            .map(|range| (range.guest, range.host, range.bytes))
+            .collect();
+        match transport.publish_guest_ram(&dram_ranges) {
+            Ok(Some(committed)) => output::arguments(format_args!(
+                "GUEST Reims zero-copy RAM map ranges={committed} (staged={})\n",
+                dram_ranges.len()
+            )),
+            Ok(None) => output::arguments(format_args!(
+                "GUEST Reims zero-copy RAM map unsupported by host QEMU (copy-only mode)\n"
+            )),
+            Err(error) => output::arguments(format_args!(
+                "GUEST Reims zero-copy RAM map warning: {error}\n"
+            )),
+        }
         let installed = match (direct_reims_region, vector) {
             (true, Some(vector)) => {
                 devices.add_hosted_reims_direct_region_with_interrupt(apertures, transport, vector)

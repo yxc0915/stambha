@@ -4193,6 +4193,8 @@ fn engine_waits_open_native_event_spins_only_where_other_pes_run() {
         start: 7,
         turns: 9,
         streamed: 4,
+        held_streak: 0,
+        held_completed: 0,
     };
     machine.take_event_spins();
     let levels = machine.step_timing().unwrap().levels;

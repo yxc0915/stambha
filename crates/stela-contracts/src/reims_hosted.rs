@@ -20,15 +20,31 @@ const DOORBELL_PAGES_HI: u64 = 1 << (46 - 32);
 pub const REGISTER_BYTES: u64 = 2048;
 pub const REGION_BYTES: u64 = 1 << 30;
 pub const DOORBELL_BYTES: u64 = 4 << 20;
-/// Outer QEMU's hosted-only interrupt readouts in BAR4.
+/// Outer QEMU's hosted-only interrupt and RAM-map control registers in BAR4.
+pub const HOST_RAM_GUEST_PA_LO_OFFSET: u64 = DOORBELL_BYTES - 0x2c;
+pub const HOST_RAM_GUEST_PA_HI_OFFSET: u64 = DOORBELL_BYTES - 0x28;
+pub const HOST_RAM_HOST_GPA_LO_OFFSET: u64 = DOORBELL_BYTES - 0x24;
+pub const HOST_RAM_HOST_GPA_HI_OFFSET: u64 = DOORBELL_BYTES - 0x20;
+pub const HOST_RAM_BYTES_LO_OFFSET: u64 = DOORBELL_BYTES - 0x1c;
+pub const HOST_RAM_BYTES_HI_OFFSET: u64 = DOORBELL_BYTES - 0x18;
+pub const HOST_RAM_CMD_OFFSET: u64 = DOORBELL_BYTES - 0x14;
+pub const HOST_RAM_SIGNATURE_OFFSET: u64 = DOORBELL_BYTES - 0x10;
+pub const HOST_RAM_SIGNATURE: u32 = 0x524d_4150;
+pub const HOST_RAM_CMD_CLEAR: u32 = 1;
+pub const HOST_RAM_CMD_ADD: u32 = 2;
+pub const HOST_RAM_CMD_COMMIT: u32 = 3;
+pub const HOST_CONTROL_MIN_OFFSET: u64 = HOST_RAM_GUEST_PA_LO_OFFSET;
 pub const HOST_IRQ_SIGNATURE_OFFSET: u64 = DOORBELL_BYTES - 8;
 pub const HOST_IRQ_GENERATION_OFFSET: u64 = DOORBELL_BYTES - 4;
 pub const HOST_IRQ_SIGNATURE: u32 = 0x5249_5251;
 /// Guest read returns the observed generation. A matching write acknowledges it.
 pub const GUEST_IRQ_TOKEN: u64 = REGISTER_BYTES - 4;
 const ARM_PAGE: u64 = 16 << 10;
-// 250 us in the guest system counter's 24 MHz ticks.
-const IRQ_POLL_TICKS: u64 = 6000;
+// Adaptive host IRQ polling intervals in the guest system counter's 24 MHz ticks:
+// 1.0 ms active cadence for 50 ms after activity or IRQ, decaying to 5.0 ms idle.
+const ACTIVE_POLL_TICKS: u64 = 24_000;
+const IDLE_POLL_TICKS: u64 = 120_000;
+const ACTIVE_WINDOW_TICKS: u64 = 1_200_000;
 
 // Separate device offsets distinguish the three guest-physical mappings.
 const REGION_OFFSET: u64 = 1 << 32;
@@ -53,6 +69,12 @@ pub trait Transport {
     /// data. None means the transport has no notification channel.
     fn interrupt_generation(&mut self) -> Result<Option<u32>, Refusal> {
         Ok(None)
+    }
+
+    /// True once the hosted translator has published its inner ARM64 DRAM map
+    /// to outer QEMU via the RMAP mailbox, allowing zero-copy SURFACE_PAGES.
+    fn guest_ram_mapped(&self) -> bool {
+        false
     }
 }
 
@@ -105,6 +127,7 @@ pub enum InstallError {
 
 /// Check the outer device's protocol before exposing it to the ARM guest.
 pub fn validate_wire(transport: &mut impl Transport) -> Result<(), InstallError> {
+    let guest_ram_mapped = transport.guest_ram_mapped();
     let mut register =
         |offset| transport.read(Bar::Registers, offset, Width::Word).map_err(InstallError::Transport);
     if register(0)? != MAGIC || register(4)? != VERSION {
@@ -112,7 +135,7 @@ pub fn validate_wire(transport: &mut impl Transport) -> Result<(), InstallError>
     }
     let lo = register(8)?;
     let hi = register(12)?;
-    if lo & SURFACE_PAGES != 0 || hi & POOL_FEATURES_HI != 0 {
+    if (!guest_ram_mapped && lo & SURFACE_PAGES != 0) || hi & POOL_FEATURES_HI != 0 {
         return Err(InstallError::GuestRamFeatures);
     }
     if hi & DOORBELL_PAGES_HI == 0 || register(20)? != REGION_BYTES || register(24)? != 0 {
@@ -180,7 +203,7 @@ fn install_inner(
             .interrupt_generation()
             .map_err(InstallError::Transport)?
             .ok_or(InstallError::InterruptUnavailable)?;
-        Some(Interrupt { input, seen, next_poll: 0 })
+        Some(Interrupt { input, seen, next_poll: 0, active_until: 0 })
     } else {
         None
     };
@@ -216,6 +239,7 @@ struct Interrupt {
     input: AicInput,
     seen: u32,
     next_poll: u64,
+    active_until: u64,
 }
 
 fn register(offset: u64, width: Width, direction: Direction) -> Result<(Bar, u64), MmioError> {
@@ -269,8 +293,14 @@ impl<T: Transport + 'static> MmioDevice for Device<T> {
             if generation != irq.seen {
                 irq.seen = generation;
                 access.interrupts.set_level(Wire::Aic(irq.input), true);
+                irq.active_until = access.now.saturating_add(ACTIVE_WINDOW_TICKS);
             }
-            irq.next_poll = access.now.saturating_add(IRQ_POLL_TICKS);
+            let interval = if access.now < irq.active_until {
+                ACTIVE_POLL_TICKS
+            } else {
+                IDLE_POLL_TICKS
+            };
+            irq.next_poll = access.now.saturating_add(interval);
         }
         Ok(Some(irq.next_poll))
     }
@@ -296,18 +326,26 @@ impl<T: Transport + 'static> MmioDevice for Device<T> {
         access: &mut Access<'_>,
     ) -> Result<(), MmioError> {
         let (bar, at) = register(offset, width, Direction::Write)?;
-        if let Some(irq) = &self.irq
+        if let Some(irq) = &mut self.irq
             && bar == Bar::Registers
             && at == GUEST_IRQ_TOKEN
         {
             if value as u32 == irq.seen {
                 access.interrupts.set_level(Wire::Aic(irq.input), false);
+                irq.active_until = access.now.saturating_add(ACTIVE_WINDOW_TICKS);
             }
             return Ok(());
         }
         self.transport
             .write(bar, at, width, value)
-            .map_err(|error| bus::refuse(NAME, offset, width, Direction::Write, error))
+            .map_err(|error| bus::refuse(NAME, offset, width, Direction::Write, error))?;
+        if matches!(bar, Bar::Doorbells | Bar::Registers)
+            && let Some(irq) = &mut self.irq
+        {
+            irq.active_until = access.now.saturating_add(ACTIVE_WINDOW_TICKS);
+            irq.next_poll = irq.next_poll.min(access.now.saturating_add(ACTIVE_POLL_TICKS));
+        }
+        Ok(())
     }
 }
 
@@ -423,23 +461,71 @@ mod tests {
         let mut latch = InterruptLatch::new();
         let token = ADDRESSES.registers + GUEST_IRQ_TOKEN;
         let mut access = Access::new(0, 0, &mut latch);
-        assert_eq!(bus.advance(&mut access), Ok(Some(IRQ_POLL_TICKS)));
+        assert_eq!(bus.advance(&mut access), Ok(Some(IDLE_POLL_TICKS)));
         assert!(latch.take_aic_inputs().is_empty());
 
         generation.set(0);
-        let mut access = Access::new(0, IRQ_POLL_TICKS, &mut latch);
-        assert_eq!(bus.advance(&mut access), Ok(Some(2 * IRQ_POLL_TICKS)));
+        let first_irq = IDLE_POLL_TICKS;
+        let mut access = Access::new(0, first_irq, &mut latch);
+        assert_eq!(bus.advance(&mut access), Ok(Some(first_irq + ACTIVE_POLL_TICKS)));
         assert_eq!(bus.read(token, Width::Word, &mut access), Ok(0));
         assert_eq!(latch.take_aic_inputs().as_slice(), &[(input, true)]);
 
         generation.set(1);
-        let mut access = Access::new(0, 2 * IRQ_POLL_TICKS, &mut latch);
-        assert_eq!(bus.advance(&mut access), Ok(Some(3 * IRQ_POLL_TICKS)));
+        let second_irq = first_irq + ACTIVE_POLL_TICKS;
+        let mut access = Access::new(0, second_irq, &mut latch);
+        assert_eq!(bus.advance(&mut access), Ok(Some(second_irq + ACTIVE_POLL_TICKS)));
         bus.write(token, Width::Word, 0, &mut access).unwrap();
         assert!(latch.take_aic_inputs().is_empty());
 
-        let mut access = Access::new(0, 2 * IRQ_POLL_TICKS, &mut latch);
+        let mut access = Access::new(0, second_irq, &mut latch);
         bus.write(token, Width::Word, 1, &mut access).unwrap();
         assert_eq!(latch.take_aic_inputs().as_slice(), &[(input, false)]);
+    }
+
+    #[test]
+    fn adaptive_irq_polling_runs_1ms_active_and_decays_to_5ms_idle() {
+        let generation = Rc::new(Cell::new(0));
+        let mut bus = Bus::new();
+        let input = AicInput::new(0, 740);
+        let host = FakeHost {
+            surface_pages: false,
+            writes: Writes::default(),
+            generation: Some(Rc::clone(&generation)),
+        };
+        install_with_interrupt(&mut bus, ADDRESSES, host, input).unwrap();
+        let mut latch = InterruptLatch::new();
+
+        // Initially idle: 5 ms cadence.
+        let mut access = Access::new(0, 0, &mut latch);
+        assert_eq!(bus.advance(&mut access), Ok(Some(IDLE_POLL_TICKS)));
+
+        // A doorbell write pulls next_poll in to 1 ms and opens the 50 ms active window.
+        let doorbell_at = 10_000;
+        let mut access = Access::new(0, doorbell_at, &mut latch);
+        bus.write(ADDRESSES.doorbells + ARM_PAGE, Width::Word, 1, &mut access).unwrap();
+        assert_eq!(bus.advance(&mut access), Ok(Some(doorbell_at + ACTIVE_POLL_TICKS)));
+
+        // Stays at 1 ms cadence throughout the active window.
+        let mut t = doorbell_at + ACTIVE_POLL_TICKS;
+        while t < doorbell_at + ACTIVE_WINDOW_TICKS {
+            let mut access = Access::new(0, t, &mut latch);
+            assert_eq!(bus.advance(&mut access), Ok(Some(t + ACTIVE_POLL_TICKS)));
+            t += ACTIVE_POLL_TICKS;
+        }
+
+        // At active_until (50 ms elapsed), cadence decays back to 5 ms idle.
+        let mut access = Access::new(0, doorbell_at + ACTIVE_WINDOW_TICKS, &mut latch);
+        assert_eq!(
+            bus.advance(&mut access),
+            Ok(Some(doorbell_at + ACTIVE_WINDOW_TICKS + IDLE_POLL_TICKS))
+        );
+
+        // An observed IRQ generation change also switches back to 1 ms cadence.
+        let irq_at = doorbell_at + ACTIVE_WINDOW_TICKS + IDLE_POLL_TICKS;
+        generation.set(1);
+        let mut access = Access::new(0, irq_at, &mut latch);
+        assert_eq!(bus.advance(&mut access), Ok(Some(irq_at + ACTIVE_POLL_TICKS)));
+        assert_eq!(latch.take_aic_inputs().as_slice(), &[(input, true)]);
     }
 }

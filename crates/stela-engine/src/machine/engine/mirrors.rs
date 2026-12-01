@@ -708,22 +708,22 @@ pub(super) fn stored(register: SystemRegister) -> bool {
     )
 }
 
+/// The PAC key tag index (`0..=4`) for half of a PAC key, if `register` is one.
+pub(super) fn pointer_key_index(register: SystemRegister) -> Option<u8> {
+    use SystemRegister::*;
+    match register {
+        APIAKeyLo_EL1 | APIAKeyHi_EL1 => Some(0),
+        APIBKeyLo_EL1 | APIBKeyHi_EL1 => Some(1),
+        APDAKeyLo_EL1 | APDAKeyHi_EL1 => Some(2),
+        APDBKeyLo_EL1 | APDBKeyHi_EL1 => Some(3),
+        APGAKeyLo_EL1 | APGAKeyHi_EL1 => Some(4),
+        _ => None,
+    }
+}
+
 /// Whether `register` is half of a PAC key.
 pub(super) fn pointer_key(register: SystemRegister) -> bool {
-    use SystemRegister::*;
-    matches!(
-        register,
-        APIAKeyLo_EL1
-            | APIAKeyHi_EL1
-            | APIBKeyLo_EL1
-            | APIBKeyHi_EL1
-            | APDAKeyLo_EL1
-            | APDAKeyHi_EL1
-            | APDBKeyLo_EL1
-            | APDBKeyHi_EL1
-            | APGAKeyLo_EL1
-            | APGAKeyHi_EL1
-    )
+    pointer_key_index(register).is_some()
 }
 
 /// Whether a generated read that ends with `register`'s value is the plain

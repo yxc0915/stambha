@@ -10,8 +10,12 @@ use stela_contracts::{
     bus::Width,
     refuse,
     reims_hosted::{
-        self, Bar, DOORBELL_BYTES, HOST_IRQ_GENERATION_OFFSET, HOST_IRQ_SIGNATURE,
-        HOST_IRQ_SIGNATURE_OFFSET, REGION_BYTES, REGISTER_BYTES, Transport,
+        self, Bar, DOORBELL_BYTES, HOST_CONTROL_MIN_OFFSET, HOST_IRQ_GENERATION_OFFSET,
+        HOST_IRQ_SIGNATURE, HOST_IRQ_SIGNATURE_OFFSET, HOST_RAM_BYTES_HI_OFFSET,
+        HOST_RAM_BYTES_LO_OFFSET, HOST_RAM_CMD_ADD, HOST_RAM_CMD_CLEAR, HOST_RAM_CMD_COMMIT,
+        HOST_RAM_CMD_OFFSET, HOST_RAM_GUEST_PA_HI_OFFSET, HOST_RAM_GUEST_PA_LO_OFFSET,
+        HOST_RAM_HOST_GPA_HI_OFFSET, HOST_RAM_HOST_GPA_LO_OFFSET, HOST_RAM_SIGNATURE,
+        HOST_RAM_SIGNATURE_OFFSET, REGION_BYTES, REGISTER_BYTES, Transport,
     },
 };
 
@@ -28,6 +32,7 @@ pub struct PciTransport {
     region_base: u64,
     doorbells: Mapping,
     hosted_irq: bool,
+    guest_ram_mapped: bool,
     _function: Function<OwnedConfig>,
 }
 
@@ -107,6 +112,7 @@ impl PciTransport {
             region_base,
             doorbells,
             hosted_irq,
+            guest_ram_mapped: false,
             _function: function,
         };
         reims_hosted::validate_wire(&mut transport)
@@ -147,6 +153,44 @@ impl PciTransport {
         Ok([base(&self.registers)?, region, base(&self.doorbells)?])
     }
 
+    /// Publish the inner ARM64 guest DRAM `(guest_pa, host_gpa, bytes)` ranges to
+    /// outer QEMU's `reims-graphics-pci` BAR4 RMAP mailbox to enable zero-copy
+    /// `RGFX_FEATURE_SURFACE_PAGES`. Returns `Ok(None)` on older QEMU without RMAP.
+    pub fn publish_guest_ram(&mut self, ranges: &[(u64, u64, u64)]) -> Result<Option<u32>, Refusal> {
+        let sig = self
+            .doorbells
+            .read32(HOST_RAM_SIGNATURE_OFFSET as usize)
+            .map_err(|error| refuse!("Reims RMAP signature: {error}", ?error))?;
+        if sig != HOST_RAM_SIGNATURE {
+            return Ok(None);
+        }
+        let write32 = |off: u64, val: u32| -> Result<(), Refusal> {
+            self.doorbells
+                .write32(off as usize, val)
+                .map_err(|error| refuse!("Reims RMAP write: {error}", ?error))
+        };
+        write32(HOST_RAM_CMD_OFFSET, HOST_RAM_CMD_CLEAR)?;
+        for &(guest_pa, host_gpa, bytes) in ranges {
+            if bytes == 0 {
+                continue;
+            }
+            write32(HOST_RAM_GUEST_PA_LO_OFFSET, guest_pa as u32)?;
+            write32(HOST_RAM_GUEST_PA_HI_OFFSET, (guest_pa >> 32) as u32)?;
+            write32(HOST_RAM_HOST_GPA_LO_OFFSET, host_gpa as u32)?;
+            write32(HOST_RAM_HOST_GPA_HI_OFFSET, (host_gpa >> 32) as u32)?;
+            write32(HOST_RAM_BYTES_LO_OFFSET, bytes as u32)?;
+            write32(HOST_RAM_BYTES_HI_OFFSET, (bytes >> 32) as u32)?;
+            write32(HOST_RAM_CMD_OFFSET, HOST_RAM_CMD_ADD)?;
+        }
+        write32(HOST_RAM_CMD_OFFSET, HOST_RAM_CMD_COMMIT)?;
+        let committed = self
+            .doorbells
+            .read32(HOST_RAM_CMD_OFFSET as usize)
+            .map_err(|error| refuse!("Reims RMAP status: {error}", ?error))?;
+        self.guest_ram_mapped = committed > 0;
+        Ok(Some(committed))
+    }
+
     fn address(&self, bar: Bar, offset: u64, width: Width) -> Result<NonNull<u8>, Refusal> {
         let (mapping, limit) = match bar {
             Bar::Registers => (&self.registers, REGISTER_BYTES),
@@ -174,7 +218,7 @@ impl PciTransport {
 impl Transport for PciTransport {
     fn read(&mut self, bar: Bar, offset: u64, width: Width) -> Result<u64, Refusal> {
         let address = self.address(bar, offset, width)?;
-        if bar == Bar::Doorbells && offset >= HOST_IRQ_SIGNATURE_OFFSET {
+        if bar == Bar::Doorbells && offset >= HOST_CONTROL_MIN_OFFSET {
             return Ok(0);
         }
         // SAFETY: the live uncached mapping covers this naturally aligned
@@ -190,6 +234,9 @@ impl Transport for PciTransport {
     }
 
     fn write(&mut self, bar: Bar, offset: u64, width: Width, value: u64) -> Result<(), Refusal> {
+        if bar == Bar::Doorbells && offset >= HOST_CONTROL_MIN_OFFSET {
+            return Ok(());
+        }
         let address = self.address(bar, offset, width)?;
         // SAFETY: as for read; the uncached x86 mapping orders the accesses
         // to the ring before a subsequent MMIO doorbell.
@@ -212,5 +259,9 @@ impl Transport for PciTransport {
             .read32(HOST_IRQ_GENERATION_OFFSET as usize)
             .map(Some)
             .map_err(|error| refuse!("Reims host IRQ generation: {error}", ?error))
+    }
+
+    fn guest_ram_mapped(&self) -> bool {
+        self.guest_ram_mapped
     }
 }
