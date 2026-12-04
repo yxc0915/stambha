@@ -27,7 +27,16 @@ impl AppleDevices {
         let input = self.bus.device::<Aic2>(id)
             .and_then(|aic| aic.input_for_vector(vector))
             .ok_or(InstallError::InterruptInput)?;
-        reims_hosted::install_with_interrupt(&mut self.bus, addresses, transport, input)
+        let metrics = Arc::new(reims_hosted::IrqMetrics::new());
+        let id = reims_hosted::install_with_interrupt_metrics(
+            &mut self.bus,
+            addresses,
+            transport,
+            input,
+            Arc::clone(&metrics),
+        )?;
+        self.hosted_reims_metrics = Some(metrics);
+        Ok(id)
     }
 
     /// Mount only registers and doorbells on the MMIO bus when BAR2 is mapped
@@ -54,12 +63,22 @@ impl AppleDevices {
         let input = self.bus.device::<Aic2>(id)
             .and_then(|aic| aic.input_for_vector(vector))
             .ok_or(InstallError::InterruptInput)?;
-        reims_hosted::install_direct_region_with_interrupt(
+        let metrics = Arc::new(reims_hosted::IrqMetrics::new());
+        let id = reims_hosted::install_direct_region_with_interrupt_metrics(
             &mut self.bus,
             addresses,
             transport,
             input,
-        )
+            Arc::clone(&metrics),
+        )?;
+        self.hosted_reims_metrics = Some(metrics);
+        Ok(id)
+    }
+
+    pub fn hosted_reims_irq_stats(&self) -> Option<stela_contracts::reims_hosted::IrqStats> {
+        self.hosted_reims_metrics
+            .as_deref()
+            .map(stela_contracts::reims_hosted::IrqMetrics::snapshot)
     }
 
     /// A StelaGPU call gate over `service`, its window at `physical` and

@@ -189,6 +189,13 @@ impl ParseState<'_> {
                     return Err(Error::HostedReimsIrq);
                 }
             }
+            HOSTED_REIMS_IRQ_MODE => {
+                let requested = value().ok_or(Error::HostedReimsIrqMode)?;
+                let mode = HostedReimsIrqMode::parse(requested)?;
+                if options.hosted_reims_irq_mode.replace(mode).is_some() {
+                    return Err(Error::HostedReimsIrqMode);
+                }
+            }
             "--monitor-trace" => options.monitor_trace = true,
             "--display-trace" => options.display_trace = true,
             "--native-shared-check" => flag(

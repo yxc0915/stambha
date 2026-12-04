@@ -3,7 +3,8 @@
 //! The host transport owns the outer PCI resources. The inner guest sees the
 //! graphics registers below MSI-X, the command region and the doorbell pages.
 //! MSI-X and the guest's own RAM have separate ownership and are not forwarded.
-use alloc::boxed::Box;
+use alloc::{boxed::Box, sync::Arc};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::{
     Refusal,
@@ -45,6 +46,7 @@ const ARM_PAGE: u64 = 16 << 10;
 const ACTIVE_POLL_TICKS: u64 = 24_000;
 const IDLE_POLL_TICKS: u64 = 120_000;
 const ACTIVE_WINDOW_TICKS: u64 = 1_200_000;
+const EVENT_SAFETY_POLL_TICKS: u64 = 2_400_000;
 
 // Separate device offsets distinguish the three guest-physical mappings.
 const REGION_OFFSET: u64 = 1 << 32;
@@ -75,6 +77,83 @@ pub trait Transport {
     /// to outer QEMU via the RMAP mailbox, allowing zero-copy SURFACE_PAGES.
     fn guest_ram_mapped(&self) -> bool {
         false
+    }
+
+    /// True when host completion wakes arrive via an event interrupt rather
+    /// than adaptive 1 ms / 5 ms polling.
+    fn event_driven(&self) -> bool {
+        false
+    }
+
+    /// Monotonic host interrupt signal count observed for this transport.
+    fn signal_count(&self) -> u64 {
+        0
+    }
+}
+
+/// Snapshot of hosted Reims interrupt delivery across all four stages:
+/// host signal wake -> host token poll -> AIC assertion -> guest token ACK.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IrqStats {
+    pub event_driven: bool,
+    pub seen: u32,
+    pub polls: u64,
+    pub msi_wakes: u64,
+    pub fallback_polls: u64,
+    pub injects: u64,
+    pub coalesced: u64,
+    pub token_reads: u64,
+    pub acks: u64,
+    pub stale_acks: u64,
+    pub ack_lat_sum_ticks: u64,
+    pub ack_lat_max_ticks: u64,
+    pub ack_lat_samples: u64,
+    pub first_inject_ticks: u64,
+    pub first_ack_ticks: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct IrqMetrics {
+    event_driven: AtomicBool,
+    seen: AtomicU32,
+    polls: AtomicU64,
+    msi_wakes: AtomicU64,
+    fallback_polls: AtomicU64,
+    injects: AtomicU64,
+    coalesced: AtomicU64,
+    token_reads: AtomicU64,
+    acks: AtomicU64,
+    stale_acks: AtomicU64,
+    ack_lat_sum_ticks: AtomicU64,
+    ack_lat_max_ticks: AtomicU64,
+    ack_lat_samples: AtomicU64,
+    first_inject_ticks: AtomicU64,
+    first_ack_ticks: AtomicU64,
+}
+
+impl IrqMetrics {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn snapshot(&self) -> IrqStats {
+        IrqStats {
+            event_driven: self.event_driven.load(Ordering::Relaxed),
+            seen: self.seen.load(Ordering::Relaxed),
+            polls: self.polls.load(Ordering::Relaxed),
+            msi_wakes: self.msi_wakes.load(Ordering::Relaxed),
+            fallback_polls: self.fallback_polls.load(Ordering::Relaxed),
+            injects: self.injects.load(Ordering::Relaxed),
+            coalesced: self.coalesced.load(Ordering::Relaxed),
+            token_reads: self.token_reads.load(Ordering::Relaxed),
+            acks: self.acks.load(Ordering::Relaxed),
+            stale_acks: self.stale_acks.load(Ordering::Relaxed),
+            ack_lat_sum_ticks: self.ack_lat_sum_ticks.load(Ordering::Relaxed),
+            ack_lat_max_ticks: self.ack_lat_max_ticks.load(Ordering::Relaxed),
+            ack_lat_samples: self.ack_lat_samples.load(Ordering::Relaxed),
+            first_inject_ticks: self.first_inject_ticks.load(Ordering::Relaxed),
+            first_ack_ticks: self.first_ack_ticks.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -151,7 +230,7 @@ pub fn install(
     addresses: Apertures,
     transport: impl Transport + 'static,
 ) -> Result<DeviceId, InstallError> {
-    install_inner(bus, addresses, transport, None, false)
+    install_inner(bus, addresses, transport, None, false, None)
 }
 
 /// Install the device with a level AIC input serviced through GUEST_IRQ_TOKEN.
@@ -161,7 +240,18 @@ pub fn install_with_interrupt(
     transport: impl Transport + 'static,
     input: AicInput,
 ) -> Result<DeviceId, InstallError> {
-    install_inner(bus, addresses, transport, Some(input), false)
+    install_inner(bus, addresses, transport, Some(input), false, None)
+}
+
+/// [`install_with_interrupt`] exporting live interrupt metrics.
+pub fn install_with_interrupt_metrics(
+    bus: &mut Bus,
+    addresses: Apertures,
+    transport: impl Transport + 'static,
+    input: AicInput,
+    metrics: Arc<IrqMetrics>,
+) -> Result<DeviceId, InstallError> {
+    install_inner(bus, addresses, transport, Some(input), false, Some(metrics))
 }
 
 /// Install only registers and doorbells on the MMIO bus when BAR2 (the command
@@ -171,7 +261,7 @@ pub fn install_direct_region(
     addresses: Apertures,
     transport: impl Transport + 'static,
 ) -> Result<DeviceId, InstallError> {
-    install_inner(bus, addresses, transport, None, true)
+    install_inner(bus, addresses, transport, None, true, None)
 }
 
 /// [`install_direct_region`] with a level AIC input serviced through GUEST_IRQ_TOKEN.
@@ -181,7 +271,18 @@ pub fn install_direct_region_with_interrupt(
     transport: impl Transport + 'static,
     input: AicInput,
 ) -> Result<DeviceId, InstallError> {
-    install_inner(bus, addresses, transport, Some(input), true)
+    install_inner(bus, addresses, transport, Some(input), true, None)
+}
+
+/// [`install_direct_region_with_interrupt`] exporting live interrupt metrics.
+pub fn install_direct_region_with_interrupt_metrics(
+    bus: &mut Bus,
+    addresses: Apertures,
+    transport: impl Transport + 'static,
+    input: AicInput,
+    metrics: Arc<IrqMetrics>,
+) -> Result<DeviceId, InstallError> {
+    install_inner(bus, addresses, transport, Some(input), true, Some(metrics))
 }
 
 fn install_inner(
@@ -190,6 +291,7 @@ fn install_inner(
     mut transport: impl Transport + 'static,
     input: Option<AicInput>,
     direct_region: bool,
+    metrics: Option<Arc<IrqMetrics>>,
 ) -> Result<DeviceId, InstallError> {
     if [addresses.registers, addresses.region, addresses.doorbells]
         .into_iter()
@@ -203,7 +305,21 @@ fn install_inner(
             .interrupt_generation()
             .map_err(InstallError::Transport)?
             .ok_or(InstallError::InterruptUnavailable)?;
-        Some(Interrupt { input, seen, next_poll: 0, active_until: 0 })
+        let metrics = metrics.unwrap_or_else(|| Arc::new(IrqMetrics::new()));
+        metrics
+            .event_driven
+            .store(transport.event_driven(), Ordering::Relaxed);
+        metrics.seen.store(seen, Ordering::Relaxed);
+        Some(Interrupt {
+            input,
+            seen,
+            next_poll: 0,
+            active_until: 0,
+            last_signal: transport.signal_count(),
+            pending: false,
+            pending_since: 0,
+            metrics,
+        })
     } else {
         None
     };
@@ -240,6 +356,10 @@ struct Interrupt {
     seen: u32,
     next_poll: u64,
     active_until: u64,
+    last_signal: u64,
+    pending: bool,
+    pending_since: u64,
+    metrics: Arc<IrqMetrics>,
 }
 
 fn register(offset: u64, width: Width, direction: Direction) -> Result<(Bar, u64), MmioError> {
@@ -280,7 +400,28 @@ impl<T: Transport + 'static> MmioDevice for Device<T> {
         let Some(irq) = &mut self.irq else {
             return Ok(None);
         };
-        if access.now >= irq.next_poll {
+        let event_driven = self.transport.event_driven();
+        irq.metrics
+            .event_driven
+            .store(event_driven, Ordering::Relaxed);
+        let signals = self.transport.signal_count();
+        let signal_bumped = event_driven && signals != irq.last_signal;
+        let timer_due = access.now >= irq.next_poll;
+        let should_poll = if event_driven {
+            signal_bumped || timer_due
+        } else {
+            timer_due
+        };
+        if should_poll {
+            irq.metrics.polls.fetch_add(1, Ordering::Relaxed);
+            if event_driven {
+                if signal_bumped {
+                    irq.metrics.msi_wakes.fetch_add(1, Ordering::Relaxed);
+                    irq.last_signal = signals;
+                } else {
+                    irq.metrics.fallback_polls.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             let generation = self.transport.interrupt_generation().map_err(|error| {
                 bus::refuse(NAME, GUEST_IRQ_TOKEN, Width::Word, Direction::Read, error)
             })?;
@@ -291,16 +432,40 @@ impl<T: Transport + 'static> MmioDevice for Device<T> {
                 ));
             };
             if generation != irq.seen {
+                let delta = u64::from(generation.wrapping_sub(irq.seen));
+                if irq.pending {
+                    irq.metrics.coalesced.fetch_add(delta, Ordering::Relaxed);
+                } else {
+                    irq.metrics.injects.fetch_add(1, Ordering::Relaxed);
+                    if delta > 1 {
+                        irq.metrics.coalesced.fetch_add(delta - 1, Ordering::Relaxed);
+                    }
+                    irq.pending = true;
+                    irq.pending_since = access.now;
+                    let _ = irq.metrics.first_inject_ticks.compare_exchange(
+                        0,
+                        access.now.max(1),
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                }
                 irq.seen = generation;
+                irq.metrics.seen.store(generation, Ordering::Relaxed);
                 access.interrupts.set_level(Wire::Aic(irq.input), true);
-                irq.active_until = access.now.saturating_add(ACTIVE_WINDOW_TICKS);
+                if !event_driven {
+                    irq.active_until = access.now.saturating_add(ACTIVE_WINDOW_TICKS);
+                }
             }
-            let interval = if access.now < irq.active_until {
-                ACTIVE_POLL_TICKS
+            if event_driven {
+                irq.next_poll = access.now.saturating_add(EVENT_SAFETY_POLL_TICKS);
             } else {
-                IDLE_POLL_TICKS
-            };
-            irq.next_poll = access.now.saturating_add(interval);
+                let interval = if access.now < irq.active_until {
+                    ACTIVE_POLL_TICKS
+                } else {
+                    IDLE_POLL_TICKS
+                };
+                irq.next_poll = access.now.saturating_add(interval);
+            }
         }
         Ok(Some(irq.next_poll))
     }
@@ -311,6 +476,7 @@ impl<T: Transport + 'static> MmioDevice for Device<T> {
             && bar == Bar::Registers
             && at == GUEST_IRQ_TOKEN
         {
+            irq.metrics.token_reads.fetch_add(1, Ordering::Relaxed);
             return Ok(u64::from(irq.seen));
         }
         self.transport
@@ -332,14 +498,34 @@ impl<T: Transport + 'static> MmioDevice for Device<T> {
         {
             if value as u32 == irq.seen {
                 access.interrupts.set_level(Wire::Aic(irq.input), false);
-                irq.active_until = access.now.saturating_add(ACTIVE_WINDOW_TICKS);
+                irq.metrics.acks.fetch_add(1, Ordering::Relaxed);
+                let _ = irq.metrics.first_ack_ticks.compare_exchange(
+                    0,
+                    access.now.max(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                if irq.pending {
+                    let lat = access.now.saturating_sub(irq.pending_since);
+                    irq.metrics.ack_lat_sum_ticks.fetch_add(lat, Ordering::Relaxed);
+                    irq.metrics.ack_lat_max_ticks.fetch_max(lat, Ordering::Relaxed);
+                    irq.metrics.ack_lat_samples.fetch_add(1, Ordering::Relaxed);
+                    irq.pending = false;
+                }
+                if !self.transport.event_driven() {
+                    irq.active_until = access.now.saturating_add(ACTIVE_WINDOW_TICKS);
+                }
+            } else {
+                irq.metrics.stale_acks.fetch_add(1, Ordering::Relaxed);
             }
             return Ok(());
         }
+        let event_driven = self.transport.event_driven();
         self.transport
             .write(bar, at, width, value)
             .map_err(|error| bus::refuse(NAME, offset, width, Direction::Write, error))?;
         if matches!(bar, Bar::Doorbells | Bar::Registers)
+            && !event_driven
             && let Some(irq) = &mut self.irq
         {
             irq.active_until = access.now.saturating_add(ACTIVE_WINDOW_TICKS);
@@ -527,5 +713,102 @@ mod tests {
         let mut access = Access::new(0, irq_at, &mut latch);
         assert_eq!(bus.advance(&mut access), Ok(Some(irq_at + ACTIVE_POLL_TICKS)));
         assert_eq!(latch.take_aic_inputs().as_slice(), &[(input, true)]);
+    }
+
+    #[test]
+    fn event_driven_waits_for_signal_or_safety_timer_and_tracks_metrics() {
+        struct EventHost {
+            generation: Rc<Cell<u32>>,
+            signals: Rc<Cell<u64>>,
+            polls: Rc<Cell<u64>>,
+        }
+        impl Transport for EventHost {
+            fn read(&mut self, bar: Bar, offset: u64, _: Width) -> Result<u64, Refusal> {
+                match (bar, offset) {
+                    (Bar::Registers, 0) => Ok(MAGIC),
+                    (Bar::Registers, 4) => Ok(VERSION),
+                    (Bar::Registers, 8) => Ok(0),
+                    (Bar::Registers, 12) => Ok(DOORBELL_PAGES_HI),
+                    (Bar::Registers, 20) => Ok(REGION_BYTES),
+                    (Bar::Registers, 24) => Ok(0),
+                    _ => Ok(0),
+                }
+            }
+            fn write(&mut self, _: Bar, _: u64, _: Width, _: u64) -> Result<(), Refusal> {
+                Ok(())
+            }
+            fn interrupt_generation(&mut self) -> Result<Option<u32>, Refusal> {
+                self.polls.set(self.polls.get() + 1);
+                Ok(Some(self.generation.get()))
+            }
+            fn event_driven(&self) -> bool {
+                true
+            }
+            fn signal_count(&self) -> u64 {
+                self.signals.get()
+            }
+        }
+
+        let mut bus = Bus::new();
+        let input = AicInput::new(0, 45);
+        let generation = Rc::new(Cell::new(0));
+        let signals = Rc::new(Cell::new(0));
+        let polls = Rc::new(Cell::new(0));
+        let metrics = Arc::new(IrqMetrics::new());
+        let host = EventHost {
+            generation: generation.clone(),
+            signals: signals.clone(),
+            polls: polls.clone(),
+        };
+        install_with_interrupt_metrics(&mut bus, ADDRESSES, host, input, metrics.clone()).unwrap();
+        let mut latch = InterruptLatch::new();
+
+        // Install read generation once; at t=0 timer_due fires initial safety poll -> next_poll = 100 ms.
+        assert_eq!(polls.get(), 1);
+        let mut access = Access::new(0, 0, &mut latch);
+        assert_eq!(bus.advance(&mut access), Ok(Some(EVENT_SAFETY_POLL_TICKS)));
+        assert_eq!(polls.get(), 2);
+
+        // Doorbell write in event-driven mode does not shrink next_poll to 1 ms.
+        let mut access = Access::new(0, 10_000, &mut latch);
+        bus.write(ADDRESSES.doorbells + ARM_PAGE, Width::Word, 1, &mut access).unwrap();
+        assert_eq!(bus.advance(&mut access), Ok(Some(EVENT_SAFETY_POLL_TICKS)));
+        assert_eq!(polls.get(), 2);
+
+        // Signal bump triggers immediate poll even far before EVENT_SAFETY_POLL_TICKS.
+        generation.set(2);
+        signals.set(1);
+        let irq_at = 25_000;
+        let mut access = Access::new(0, irq_at, &mut latch);
+        assert_eq!(bus.advance(&mut access), Ok(Some(irq_at + EVENT_SAFETY_POLL_TICKS)));
+        assert_eq!(polls.get(), 3);
+        assert_eq!(latch.take_aic_inputs().as_slice(), &[(input, true)]);
+
+        // Guest reads token, writes stale ack, then writes matching ack.
+        let ack_at = 27_400;
+        let mut access = Access::new(0, ack_at, &mut latch);
+        assert_eq!(bus.read(ADDRESSES.registers + GUEST_IRQ_TOKEN, Width::Word, &mut access), Ok(2));
+        bus.write(ADDRESSES.registers + GUEST_IRQ_TOKEN, Width::Word, 1, &mut access).unwrap();
+        assert!(latch.take_aic_inputs().is_empty());
+        let mut access = Access::new(0, ack_at, &mut latch);
+        bus.write(ADDRESSES.registers + GUEST_IRQ_TOKEN, Width::Word, 2, &mut access).unwrap();
+        assert_eq!(latch.take_aic_inputs().as_slice(), &[(input, false)]);
+
+        let stats = metrics.snapshot();
+        assert!(stats.event_driven);
+        assert_eq!(stats.seen, 2);
+        assert_eq!(stats.polls, 2);
+        assert_eq!(stats.msi_wakes, 1);
+        assert_eq!(stats.fallback_polls, 1);
+        assert_eq!(stats.injects, 1);
+        assert_eq!(stats.coalesced, 1);
+        assert_eq!(stats.token_reads, 1);
+        assert_eq!(stats.acks, 1);
+        assert_eq!(stats.stale_acks, 1);
+        assert_eq!(stats.ack_lat_samples, 1);
+        assert_eq!(stats.ack_lat_sum_ticks, 2_400);
+        assert_eq!(stats.ack_lat_max_ticks, 2_400);
+        assert_eq!(stats.first_inject_ticks, irq_at);
+        assert_eq!(stats.first_ack_ticks, ack_at);
     }
 }

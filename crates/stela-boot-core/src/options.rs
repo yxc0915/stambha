@@ -132,11 +132,45 @@ pub const PROBE_HOSTED_REIMS: &str = "--probe-hosted-reims";
 pub const HOSTED_REIMS_BASE: &str = "--hosted-reims-base";
 /// Wire hosted Reims completions to an ARM AIC vector.
 pub const HOSTED_REIMS_IRQ: &str = "--hosted-reims-irq";
+pub const HOSTED_REIMS_IRQ_MODE: &str = "--hosted-reims-irq-mode";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostedReimsIrq {
     Auto,
     Vector(u32),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HostedReimsIrqMode {
+    #[default]
+    Poll,
+    Event,
+}
+
+impl HostedReimsIrqMode {
+    const NAMES: [(&'static str, Self); 2] = [("poll", Self::Poll), ("event", Self::Event)];
+
+    pub fn parse(value: &str) -> Result<Self, Error> {
+        Self::NAMES
+            .iter()
+            .find(|(name, _)| *name == value)
+            .map(|(_, mode)| *mode)
+            .ok_or(Error::HostedReimsIrqMode)
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::NAMES
+            .iter()
+            .find(|(_, mode)| *mode == self)
+            .map(|(name, _)| *name)
+            .unwrap_or("poll")
+    }
+}
+
+impl fmt::Display for HostedReimsIrqMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
 }
 
 impl fmt::Display for HostedReimsIrq {
@@ -720,6 +754,7 @@ pub struct System {
     pub probe_hosted_reims: bool,
     pub hosted_reims_base: Option<u64>,
     pub hosted_reims_irq: Option<HostedReimsIrq>,
+    pub hosted_reims_irq_mode: Option<HostedReimsIrqMode>,
     /// The NVRAM boot volume the loader chose (`--boot-volume`), naming the
     /// Preboot disk's container and volume group.
     pub boot_volume: Option<BootVolume>,
@@ -1003,6 +1038,7 @@ impl Default for System {
             probe_hosted_reims: false,
             hosted_reims_base: None,
             hosted_reims_irq: None,
+            hosted_reims_irq_mode: None,
             boot_command: None,
             upgrade: false,
             recovery: None,
@@ -1616,6 +1652,7 @@ impl fmt::Display for System {
         line.flag(PROBE_HOSTED_REIMS, self.probe_hosted_reims)?;
         line.value(HOSTED_REIMS_BASE, self.hosted_reims_base.map(Hex))?;
         line.value(HOSTED_REIMS_IRQ, self.hosted_reims_irq)?;
+        line.value(HOSTED_REIMS_IRQ_MODE, self.hosted_reims_irq_mode)?;
         line.flag(boot_selection::UPGRADE_OPTION, self.upgrade)?;
         line.flag(
             boot_selection::PAIRED_RECOVERY_OPTION,

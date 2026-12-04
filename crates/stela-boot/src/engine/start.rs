@@ -3840,8 +3840,16 @@ fn start_devices(
             }
             if options.probe_hosted_reims || options.hosted_reims_base.is_some() {
                 let work = work.unwrap_or_else(|error| output::fatal(error));
-                hosted_reims =
-                    prepare_hosted_reims(handoff, options, &gpus, work, mmio, remappers, host_acpi);
+                hosted_reims = prepare_hosted_reims(
+                    handoff,
+                    options,
+                    &gpus,
+                    work,
+                    mmio,
+                    remappers,
+                    host_acpi,
+                    bsp_apic,
+                );
             }
             if options.boots_macos()
                 && let Ok(work) = work
@@ -4066,6 +4074,7 @@ fn prepare_hosted_reims(
     mmio: Option<&'static crate::native_mmio::Source>,
     remappers: &'static remapping::Remappers,
     acpi: Option<&'static aml::HostAcpi>,
+    bsp_apic: u64,
 ) -> Option<stela_drivers::probe::reims_hosted::PciTransport> {
     use stela_drivers::{gpu::Vendor, probe::reims_hosted};
     let mut matches = gpus.iter().filter(|adapter| {
@@ -4084,16 +4093,33 @@ fn prepare_hosted_reims(
     let direct_region = (retain
         && handoff.hosted_reims_region.bytes == stela_contracts::reims_hosted::REGION_BYTES)
         .then_some(handoff.hosted_reims_region.physical);
+    let event_signal = (retain
+        && options.hosted_reims_irq.is_some()
+        && options.hosted_reims_irq_mode
+            == Some(stela_boot_core::options::HostedReimsIrqMode::Event))
+    .then(|| {
+        let message = host::gpu_signal(bsp_apic)
+            .unwrap_or_else(|| output::fatal("hosted Reims MSI-X: BSP APIC ID unsupported"));
+        reims_hosted::GpuSignal {
+            message,
+            counter: host::gpu_signals,
+        }
+    });
     let (transport, [registers, region, doorbells]) = work
         .call_owned(DEVICES_START_US, move || {
             let native = services::Services::new(mmio, remappers, acpi, heap, clock, usb4_approved);
             if let Some(expected_region) = direct_region {
-                let transport =
-                    reims_hosted::PciTransport::open_direct_region(&native, address, expected_region)?;
+                let transport = reims_hosted::PciTransport::open_direct_region_with_signal(
+                    &native,
+                    address,
+                    expected_region,
+                    event_signal,
+                )?;
                 let bases = transport.bases()?;
                 Ok((Some(transport), bases))
             } else if retain {
-                let transport = reims_hosted::PciTransport::open(&native, address)?;
+                let transport =
+                    reims_hosted::PciTransport::open_with_signal(&native, address, event_signal)?;
                 let bases = transport.bases()?;
                 Ok((Some(transport), bases))
             } else {
@@ -4102,6 +4128,15 @@ fn prepare_hosted_reims(
         })
         .unwrap_or_else(|error| output::fatal(format_args!("hosted Reims probe work: {error}")))
         .unwrap_or_else(|error| output::fatal(error));
+    if let Some(signal) = event_signal {
+        output::arguments(format_args!(
+            "HOST Reims MSI-X enabled vector={:#x} apic={bsp_apic} addr={:#x} data={:#x}
+",
+            interrupts::GPU_VECTOR,
+            signal.message.address,
+            signal.message.data,
+        ));
+    }
     output::arguments(format_args!(
         "HOST Reims PCI {address}: wire v2 via BAR0={registers:#x} BAR2={region:#x} BAR4={doorbells:#x}\n"
     ));

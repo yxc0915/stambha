@@ -28,6 +28,7 @@ pub enum Error {
     Number,
     HostedReimsBase,
     HostedReimsIrq,
+    HostedReimsIrqMode,
     UrlScheme,
     UrlPath,
     UrlHost,
@@ -197,6 +198,9 @@ impl Error {
             }
             Self::HostedReimsIrq => {
                 "--hosted-reims-irq needs auto or one AIC vector, with --hosted-reims-base"
+            }
+            Self::HostedReimsIrqMode => {
+                "--hosted-reims-irq-mode must be poll or event, with --hosted-reims-irq"
             }
             Self::UrlScheme => "URL scheme must be http or https",
             Self::UrlPath => "URL without a path",

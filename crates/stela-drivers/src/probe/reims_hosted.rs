@@ -1,8 +1,9 @@
 //! Host PCI access for the copy-only Reims ARM64 transport.
 use super::{NativeServices, services::claim_unmastered};
 use crate::bus::{
+    irq::MsiMessage,
     mmio::owned::Mapping,
-    pci::{self, Address, Function, owned::OwnedConfig},
+    pci::{self, Address, Function, owned::OwnedConfig, requester::preparation::Attachment},
 };
 use core::ptr::NonNull;
 use stela_contracts::{
@@ -26,6 +27,12 @@ const REGISTER_BAR_BYTES: u64 = 4096;
 
 /// The host function and its uncached BAR mappings. The original PCI owner
 /// keeps bus mastering sealed off. MSI-X is not part of this transport.
+#[derive(Clone, Copy)]
+pub struct GpuSignal {
+    pub message: MsiMessage,
+    pub counter: fn() -> u64,
+}
+
 pub struct PciTransport {
     registers: Mapping,
     region: Option<Mapping>,
@@ -33,12 +40,22 @@ pub struct PciTransport {
     doorbells: Mapping,
     hosted_irq: bool,
     guest_ram_mapped: bool,
+    event_signal: Option<fn() -> u64>,
+    _attachment: Option<Attachment>,
     _function: Function<OwnedConfig>,
 }
 
 impl PciTransport {
     pub fn open(services: &dyn NativeServices, address: Address) -> Result<Self, Refusal> {
-        Self::open_inner(services, address, None)
+        Self::open_inner(services, address, None, None)
+    }
+
+    pub fn open_with_signal(
+        services: &dyn NativeServices,
+        address: Address,
+        signal: Option<GpuSignal>,
+    ) -> Result<Self, Refusal> {
+        Self::open_inner(services, address, None, signal)
     }
 
     /// Open the host PCI function while leaving BAR2 unmapped in the uncached
@@ -49,17 +66,44 @@ impl PciTransport {
         address: Address,
         expected_region: u64,
     ) -> Result<Self, Refusal> {
-        Self::open_inner(services, address, Some(expected_region))
+        Self::open_inner(services, address, Some(expected_region), None)
+    }
+
+    pub fn open_direct_region_with_signal(
+        services: &dyn NativeServices,
+        address: Address,
+        expected_region: u64,
+        signal: Option<GpuSignal>,
+    ) -> Result<Self, Refusal> {
+        Self::open_inner(services, address, Some(expected_region), signal)
     }
 
     fn open_inner(
         services: &dyn NativeServices,
         address: Address,
         direct_region: Option<u64>,
+        signal: Option<GpuSignal>,
     ) -> Result<Self, Refusal> {
-        let requester = claim_unmastered(services, address)
-            .map_err(|error| refuse!("Reims PCI ownership: {error}", %error))?;
-        let mut function = requester.into_function();
+        let (attachment, mut function) = if signal.is_some() {
+            let preparing = services
+                .prepare_requester(address)
+                .map_err(|error| refuse!("Reims PCI preparation: {error}", %error))?;
+            // SAFETY: Bus Master, MSI, MSI-X, and INTx are disabled while
+            // parked; hosted Reims performs no DMA or MSI-X before guest
+            // doorbells are written after device attachment.
+            let bound = unsafe { preparing.acknowledge_quiescence() }
+                .finalize()
+                .map_err(|failure| {
+                    let error = failure.error;
+                    core::mem::forget(failure);
+                    refuse!("Reims PCI requester bind: {error}", %error)
+                })?;
+            (Some(bound.attachment), bound.requester.into_function())
+        } else {
+            let requester = claim_unmastered(services, address)
+                .map_err(|error| refuse!("Reims PCI ownership: {error}", %error))?;
+            (None, requester.into_function())
+        };
         if function.vendor != VENDOR || function.device != DEVICE {
             return Err(refuse!("Reims PCI identity changed after enumeration"));
         }
@@ -106,6 +150,43 @@ impl PciTransport {
             .read32(HOST_IRQ_SIGNATURE_OFFSET as usize)
             .map_err(|error| refuse!("Reims host IRQ signature: {error}", ?error))?
             == HOST_IRQ_SIGNATURE;
+        let event_signal = if let Some(GpuSignal { message, counter }) = signal {
+            if !hosted_irq {
+                return Err(refuse!("Reims host IRQ signature absent for MSI-X event mode"));
+            }
+            let interrupts = function
+                .interrupts()
+                .map_err(|error| refuse!("Reims PCI interrupts: {error}", ?error))?;
+            let msix = interrupts
+                .msix
+                .ok_or_else(|| refuse!("Reims PCI device lacks MSI-X capability"))?;
+            if msix.table_bar != 0
+                || msix.vectors < 1
+                || u64::from(msix.table_offset) < REGISTER_BYTES
+                || u64::from(msix.table_offset).saturating_add(16) > REGISTER_BAR_BYTES
+            {
+                return Err(refuse!("Reims PCI MSI-X table geometry unsupported"));
+            }
+            let table_offset = msix.table_offset as usize;
+            function
+                .enable_bus_master()
+                .map_err(|error| refuse!("Reims PCI bus master: {error}", ?error))?;
+            function
+                .enable_msix(msix, || {
+                    let map_err = |_| crate::block::BlockError::Protocol("Reims MSI-X table write");
+                    registers.write32(table_offset, message.address as u32).map_err(map_err)?;
+                    registers
+                        .write32(table_offset + 4, (message.address >> 32) as u32)
+                        .map_err(map_err)?;
+                    registers.write32(table_offset + 8, message.data).map_err(map_err)?;
+                    registers.write32(table_offset + 12, 0).map_err(map_err)?;
+                    Ok(())
+                })
+                .map_err(|error| refuse!("Reims PCI MSI-X enable: {error}", ?error))?;
+            Some(counter)
+        } else {
+            None
+        };
         let mut transport = Self {
             registers,
             region,
@@ -113,6 +194,8 @@ impl PciTransport {
             doorbells,
             hosted_irq,
             guest_ram_mapped: false,
+            event_signal,
+            _attachment: attachment,
             _function: function,
         };
         reims_hosted::validate_wire(&mut transport)
@@ -263,5 +346,13 @@ impl Transport for PciTransport {
 
     fn guest_ram_mapped(&self) -> bool {
         self.guest_ram_mapped
+    }
+
+    fn event_driven(&self) -> bool {
+        self.event_signal.is_some()
+    }
+
+    fn signal_count(&self) -> u64 {
+        self.event_signal.map_or(0, |counter| counter())
     }
 }

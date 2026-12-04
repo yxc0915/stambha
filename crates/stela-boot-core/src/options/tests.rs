@@ -576,6 +576,23 @@ fn hosted_reims_irq_requires_a_guest_aperture() {
         System::parse("--system --hosted-reims-irq 740").unwrap_err(),
         Error::HostedReimsIrq
     );
+    assert_eq!(
+        round_trip("--system --hosted-reims-base 0x300000000 --hosted-reims-irq auto --hosted-reims-irq-mode poll")
+            .hosted_reims_irq_mode,
+        Some(HostedReimsIrqMode::Poll)
+    );
+    assert_eq!(
+        round_trip("--system --hosted-reims-base 0x300000000 --hosted-reims-irq auto --hosted-reims-irq-mode event")
+            .hosted_reims_irq_mode,
+        Some(HostedReimsIrqMode::Event)
+    );
+    for invalid in [
+        "--system --hosted-reims-base 0x300000000 --hosted-reims-irq-mode event",
+        "--system --hosted-reims-base 0x300000000 --hosted-reims-irq auto --hosted-reims-irq-mode bogus",
+        "--system --hosted-reims-base 0x300000000 --hosted-reims-irq auto --hosted-reims-irq-mode poll --hosted-reims-irq-mode event",
+    ] {
+        assert_eq!(System::parse(invalid).unwrap_err(), Error::HostedReimsIrqMode);
+    }
 }
 
 #[test]
