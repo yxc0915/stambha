@@ -81,7 +81,9 @@ impl core::error::Error for Error {}
 /// The [`Identity`] of the function `pci` names, as `mt7925_pci_probe` reads
 /// it: the firmware, then the driver, owns the function, then its identity
 /// registers are read through the remap window its PCI IDs select. `aspm`
-/// is whether its link enables ASPM.
+/// is whether its link enables ASPM. The second value is what the chip read
+/// when it refused the first ownership requests and gave way to a later one
+/// ([`Control::driver_own_or_reset`]).
 ///
 /// # Safety
 /// As for [`Controller::new`], before its firmware epoch: the mapping is
@@ -93,7 +95,7 @@ pub async unsafe fn identify(
     owner: Arc<dyn core::any::Any>,
     clock: Clock,
     aspm: bool,
-) -> Result<Identity, Error> {
+) -> Result<(Identity, Option<control::OwnRefusal>), Error> {
     let chip = pci
         .chip()
         .ok_or(Error::Identity(IdentityError::UnsupportedPci(pci)))?;
@@ -105,11 +107,19 @@ pub async unsafe fn identify(
     // SAFETY: `identify` requires `Controller::new`'s contract: `clock` is
     // calibrated on this CPU and these are the exclusive requester's registers.
     let mut control = unsafe { Control::new(registers, clock) }.map_err(Error::Control)?;
+    // As found, before the first write, for the log of a chip that refuses.
+    let found = control.chip_state().map_err(Error::Control)?;
     control.firmware_own().await.map_err(Error::Control)?;
-    control.driver_own(aspm).await.map_err(Error::Control)?;
+    // SAFETY: this control is new and publishes no ring; `identify`'s
+    // contract leaves no user of the firmware before this epoch.
+    let (_, refusal) = unsafe { control.driver_own_or_reset(aspm, found) }
+        .await
+        .map_err(Error::Control)?;
     let (raw_chip, raw_revision, raw_bound) =
         control.identity_registers().map_err(Error::Control)?;
-    Identity::observed(pci, raw_chip, raw_revision, raw_bound).map_err(Error::Identity)
+    Identity::observed(pci, raw_chip, raw_revision, raw_bound)
+        .map(|identity| (identity, refusal))
+        .map_err(Error::Identity)
 }
 
 pub(in crate::wifi::mediatek) struct NativeWindow {
@@ -366,19 +376,19 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Controller<I, Q, C> {
             s.control
                 .enable_sleep_protection()
                 .map_err(Error::Control)?;
-            // SAFETY: mt7925_pci_probe: driver-own, WFSYS reset, then DMA init.
-            // No ring is allocated/published or engine enabled before its ACK.
-            unsafe { s.control.initial_wfsys_reset() }
-                .await
-                .map_err(Error::Control)?;
         }
+        // SAFETY: mt7925_pci_probe and mt7921_pci_probe, for every chip of the
+        // family: driver-own, WFSYS reset, then DMA init. No ring is
+        // allocated/published or engine enabled before its ACK.
+        unsafe { s.control.initial_wfsys_reset() }
+            .await
+            .map_err(Error::Control)?;
         s.control.stop_dma(true).await.map_err(Error::Control)?;
         s.control.mask_interrupts().map_err(Error::Control)?;
         s.cleared_rings = s.control.clear_unused_queues().map_err(Error::Control)?;
-        s.control
-            .disable_global_translation()
-            .map_err(Error::Control)?;
-        let c3 = s.identity.chip == Chip::Mt7925;
+        // No MAC register (MT_MDP_DCR0 among them) before the firmware runs:
+        // its domain may still be asleep. `initialize_mac` programs them after
+        // the download, where mt7921_mac_init and mt7925_mac_init do.
         // Source order and complete layout; each returned mapping/queue
         // is held before any subsequent fallible allocation/publication.
         s.data_tx = Some(
@@ -402,7 +412,7 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Controller<I, Q, C> {
             // requester's `source` and `domain` (`install_with`'s contract).
             unsafe {
                 TxRing::install(
-                    queue(tx_ring(if c3 { 15 } else { 17 }))?,
+                    queue(tx_ring(s.identity.chip.mcu_wm_queue()))?,
                     source,
                     domain.clone(),
                     256,
@@ -422,12 +432,12 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Controller<I, Q, C> {
                     queue(rx_ring(0))?,
                     source,
                     domain.clone(),
-                    if c3 { 512 } else { 8 },
+                    s.identity.chip.mcu_event_entries(),
                 )
             }
             .map_err(Error::Ring)?,
         );
-        if !c3 {
+        if s.identity.chip.has_mcu_wa() {
             s.runtime = Some(
                 // SAFETY: as above: the same stopped engine, requester and domain.
                 unsafe { RxRing::install(queue(rx_ring(4))?, source, domain.clone(), 512) }
@@ -436,8 +446,15 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Controller<I, Q, C> {
         }
         s.data_rx = Some(
             // SAFETY: as above: the same stopped engine, requester and domain.
-            unsafe { RxRing::install(queue(rx_ring(2))?, source, domain, 1536) }
-                .map_err(Error::Ring)?,
+            unsafe {
+                RxRing::install(
+                    queue(rx_ring(2))?,
+                    source,
+                    domain,
+                    s.identity.chip.data_rx_entries(),
+                )
+            }
+            .map_err(Error::Ring)?,
         );
         // SAFETY: every ring above holds its pins and mappings for this
         // requester, the fresh phase drained prior work, and this owner
@@ -658,6 +675,11 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Controller<I, Q, C> {
                 .as_mut()
                 .unwrap()
                 .initial(&Request::rts(s.identity.chip));
+            yield_now().await;
+            s.facts.push(fact.map_err(Error::Transport)?);
+        }
+        if let Some(request) = Request::keep_full_power(s.identity.chip) {
+            let fact = s.mailbox.as_mut().unwrap().initial(&request);
             yield_now().await;
             s.facts.push(fact.map_err(Error::Transport)?);
         }

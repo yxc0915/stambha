@@ -52,6 +52,9 @@ fn from_disk(
     // (osfmk/kern/startup.h), converted to ticks only when overridden.
     // System sleep is not modeled, so `noidle` stops the idle timer that
     // would ask for it.
+    // `bcom.feature.flags` 4 is the Wi-Fi driver's "no AWDL" (its feature
+    // bit 2, `AppleBCMWLANCore::getCARD_CAPABILITIES`), which the modeled
+    // chip does not have (`stela_soc::bcm4387`); nothing else reads it.
     // The guest's Bluetooth controller is a USB function on the native hub
     // (`stela_soc::usb::hci`), so the tree says the board's Bluetooth is on
     // USB: `/arm-io/bluetooth` `transport-encoding` 0, where J473's says 7
@@ -64,7 +67,8 @@ fn from_disk(
         ecid: options.ecid,
         boot_command: options.boot_command,
         boot_args: format!(
-            "-v serial=3 serial-device-name=uart0 ml-timeout-debug-ack={} noidle=1",
+            "-v serial=3 serial-device-name=uart0 ml-timeout-debug-ack={} noidle=1 \
+             bcom.feature.flags=0x4",
             stela_boot_core::guest_timeouts::picoseconds(DEBUG_ACK_SECONDS)
         ),
         ..boot_bundle::Options::default()
@@ -81,6 +85,11 @@ fn from_disk(
     defaults
         .boot_args
         .push_str(&lock_timeout_arguments(tsc_hz, options.profile));
+    // A slower host's first boot after an install outlasts the registry
+    // quiesce wait that panics by default (`guest_timeouts::IOKIT_DEBUG`).
+    defaults
+        .boot_args
+        .push_str(&stela_boot_core::guest_timeouts::iokit_debug_argument());
     // The automatic Metal plugin repair NVRAM asked for is the manual
     // remedy's boot: single-user, filesystem protection off.
     let maintenance_write = options.maintenance_write || options.bundle_repair;
@@ -218,8 +227,11 @@ fn processor_gs() -> u64 {
 
 /// A driver starts on `device`: the boot log names it before the start
 /// begins, so a start that never ends leaves its culprit in the record the
-/// USB log receives when it resumes, and the screen's step shows it.
+/// USB log receives when it resumes, and the screen's step shows it. Each
+/// has the step watchdog's whole time, as each has its start's
+/// (`stela_driver_base::budget::renew`).
 fn device_starting(device: &str) {
+    super::step_watchdog::progress();
     output::arguments(format_args!("HOST DEVICE {device} start\n"));
     crate::status::progress(device);
 }
@@ -254,15 +266,6 @@ fn start(handoff: u64) -> Started {
             lines,
         )
     });
-    // SAFETY: CPL0 on the boot processor, which runs PE 0, with interrupts
-    // off and its descriptors installed; nothing else writes its P-state
-    // registers. After the stop record is armed, so that a fault here
-    // leaves its report. The APs ask for theirs when they are ready.
-    unsafe {
-        stela_boot_core::host_performance::request_full_performance(
-            &mut host::pmu::PerformanceRegisters,
-        )
-    };
     // Use the physmap directly: its CPU and physical bases have the
     // same alignment phase. A separately placed heap alias cannot in general
     // satisfy higher-order CPU/physical page alignment simultaneously.
@@ -279,9 +282,31 @@ fn start(handoff: u64) -> Started {
         handoff.tsc_source,
         handoff.tsc_tolerance_ppm,
     );
-    // Before any AP: the boot processor's class, its caches, clock and
-    // memory, with its heap's buffer (`HOST SPEED`).
-    super::speed::calibrate_once();
+    crate::firmware::adopt_pm_timer_port(handoff.pm_timer_port);
+    let previous = handoff
+        .previous_boot
+        .bytes
+        .min(stela_boot_core::running_record::TAIL_BYTES as u64) as usize;
+    // SAFETY: as for the loader's lines above.
+    crate::stop_record::adopt_previous_boot(unsafe {
+        core::slice::from_raw_parts(
+            layout::physical(handoff.previous_boot.physical) as *const u8,
+            previous,
+        )
+    });
+    // The screen first: a freeze or a stop between the loader's last step
+    // and the engine's screen showed only that step, finished, with nothing
+    // named (a Latitude E5470 on 0.6.5). From here each part names itself,
+    // drawn whole before it starts (`status::progress_shown`).
+    crate::status::set_clock(handoff.tsc_hz);
+    crate::status::take_screen(
+        handoff
+            .screen
+            .map(|screen| screen.relocated(layout::physical(screen.base as u64) as usize)),
+    );
+    crate::status::replay(&handoff.history[..handoff.history_bytes]);
+    crate::status::begin("Starting Stambha's engine");
+    crate::status::progress_shown("memory");
     // SAFETY: this loader-owned private seed is held in the shared physmap,
     // exclusively consumed here before any native service is published.
     if let Err(error) = unsafe { crate::random::initialize(handoff.random_seed) } {
@@ -302,6 +327,8 @@ fn start(handoff: u64) -> Started {
         handoff.gpu_pages_held,
         handoff.heap.bytes,
     );
+    crate::native_memory::retain_arenas(handoff.gpu_arena_keep);
+    crate::native_memory::set_low_memory(handoff.host_ram.free);
     // SAFETY: original private reservation held in the shared physmap, before
     // any remapper or AP has started.
     if let Err(error) = unsafe { crate::native_memory::initialize_amd_tables(handoff.amd_tables) } {
@@ -314,11 +341,11 @@ fn start(handoff: u64) -> Started {
     if let Err(error) = unsafe { crate::native_memory::initialize_low_dma(handoff.low_dma) } {
         output::arguments(format_args!("HOST LOW DMA memory unavailable: {error:?}\n"));
     }
+    crate::status::progress_shown("firmware files");
     // SAFETY: loader-reserved immutable pages, kept in every shared-window
     // physmap; metadata and Arc are created in this active engine allocator.
     let host_firmware = unsafe { crate::host_firmware::after_ebs(&handoff.host_firmware) }
         .unwrap_or_else(|error| output::fatal(error));
-    crate::status::set_clock(handoff.tsc_hz);
     // Before any AP agrees with the BSP through a software offset: from
     // then on the drivers' times and deadlines read the BSP's counter on
     // every core, as the engine's own reads do, and never one earlier than
@@ -327,15 +354,10 @@ fn start(handoff: u64) -> Started {
     stela_drivers::on_wait(crate::status::tick);
     stela_drivers::on_work(device_starting);
     stela_drivers::budget::on_processor(processor_gs);
-    crate::status::take_screen(
-        handoff
-            .screen
-            .map(|screen| screen.relocated(layout::physical(screen.base as u64) as usize)),
-    );
-    crate::status::replay(&handoff.history[..handoff.history_bytes]);
+    crate::status::progress_shown("settings");
     crate::host_inventory::restore(&handoff.host[..handoff.host_bytes.min(handoff.host.len())]);
     output::arguments(format_args!(
-        "STELA SYSTEM ENGINE window={:#x} placement={:?} tsc_hz={} guest_ranges={} \
+        "STAMBHA SYSTEM ENGINE window={:#x} placement={:?} tsc_hz={} guest_ranges={} \
          heap={}M code={}M pool={}M\n",
         layout::window(),
         handoff.placement,
@@ -352,34 +374,58 @@ fn start(handoff: u64) -> Started {
             handoff.options.bytes as usize,
         )
     };
-    let options = match core::str::from_utf8(text)
+    let mut options = match core::str::from_utf8(text)
         .map_err(|_| refuse!("stela.cfg is not UTF-8"))
         .and_then(Options::parse)
     {
         Ok(options) => options,
         Err(error) => output::fatal(error),
     };
-    // The boot processor asked for full speed before the options were
-    // read; under `--cpu-balanced` it asks again, and the APs, which ask
-    // when they are ready, take the balanced request from the start.
-    if options.cpu_balanced {
+    // Sound and the lent Bluetooth controller are on for every input boot
+    // unless --no-audio or --no-bluetooth-lend; each falls back by itself.
+    // An iPhone's USB tethering is on for every boot unless
+    // --no-iphone-tethering.
+    options.apply_feature_defaults();
+    output::arguments(format_args!(
+        "FEATURES sound {} Bluetooth lend {} iPhone tethering {}\n",
+        if options.audio { "on" } else { "off" },
+        if options.bluetooth_lend { "on" } else { "off" },
+        if options.iphone_tethering {
+            "on"
+        } else {
+            "off"
+        },
+    ));
+    // Before any processor asks for its speed ([`ask_for_speed`]). A
+    // low-power laptop's default is decided later (`balance_processors`).
+    if options.cpu_balanced && !options.no_cpu_balanced {
         stela_boot_core::host_performance::INTEL_BALANCED
             .store(true, core::sync::atomic::Ordering::Relaxed);
-        // SAFETY: as the request above: CPL0 on the boot processor with
-        // interrupts off; nothing else writes its P-state registers yet.
-        unsafe {
-            stela_boot_core::host_performance::request_again(&mut host::pmu::PerformanceRegisters)
-        };
     }
     // The GPU's own Linux backlight takes the brightness keys only when asked.
     if options.panel_backlight {
         stela_boot_core::panel_backlight::NATIVE.store(true, core::sync::atomic::Ordering::Relaxed);
     }
+    // PR #48's Intel bring-up reaches every CNVi Wi-Fi function, not the
+    // 51f1 alone, only when asked; no device has started yet.
+    if options.intel_wifi_wide {
+        stela_drivers::net::wifi::intel::identity::WIDE
+            .store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    // An Intel legacy ROM's Bluetooth is set up only when asked; no device has
+    // started yet.
+    if options.intel_bluetooth_rom {
+        stela_drivers::bluetooth::intel::rom::ENABLED
+            .store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    // Nor does the Wi-Fi of a Wireless-AC 3165 start unasked.
+    stela_drivers::net::wifi::intel::gen1::enable(options.intel_wifi_7000);
     // A profile names the code holding the heap's blocks past the size
     // classes, not only its largest.
     if options.profile {
         super::large_blocks::track_profile();
     }
+    crate::status::progress_shown("processors");
     // SAFETY: the loader handoff and all reservations stay pinned in the physmap.
     let native_processors = unsafe { crate::native_smp::validate(handoff, options.native_cores) }
         .unwrap_or_else(|error| output::fatal(error));
@@ -394,6 +440,36 @@ fn start(handoff: u64) -> Started {
         host_firmware,
         native_processors,
     }
+}
+
+/// The boot processor asks for full performance, then measures its class
+/// (`HOST SPEED`). After [`start_platform`], as Linux's intel_pstate comes
+/// after its ACPI processor _OSC: an interrupt of Intel's
+/// hardware-controlled P-states goes to system management code until _OSC
+/// bit 12 tells the firmware that the operating system takes it, and on
+/// Skylake PCs that code froze (Linux a21211672c9a). Until then the other
+/// processors are parked too, where an SMI that waits for every processor
+/// returns. Asked as the engine's first act, as 0.6.5 did, a Latitude E5470
+/// stopped there with nothing named. The APs ask when they are ready.
+fn ask_for_speed() {
+    let flags: u64;
+    // SAFETY: reads RFLAGS and masks this processor's interrupts; the
+    // branch below turns them on again only where they were on.
+    unsafe { core::arch::asm!("pushfq", "pop {}", "cli", out(reg) flags) };
+    // SAFETY: CPL0 on the boot processor, which runs PE 0, with interrupts
+    // off and its descriptors installed, before any guest code; nothing
+    // else writes its P-state registers.
+    unsafe {
+        stela_boot_core::host_performance::request_full_performance(
+            &mut host::pmu::PerformanceRegisters,
+        )
+    };
+    if flags & (1 << 9) != 0 {
+        // SAFETY: interrupts were on when this function masked them.
+        unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
+    }
+    // Before any AP's class: this processor's caches, clock and memory.
+    super::speed::calibrate_once();
 }
 
 /// The installed host with its platform and devices, and the guest's RAM
@@ -519,6 +595,7 @@ fn open_host(
         remappers,
         work: kernel_work,
     } = start_platform(handoff, &mut host_owner, options, native_processors);
+    ask_for_speed();
     // The signing service is asked only during an install, so a boot that
     // installs nothing leaves the adapter to the guest. An install without a
     // medium partition also streams its remote image.
@@ -610,6 +687,10 @@ fn open_host(
     // A machine state from before it named its ECID: the system's own boot
     // ticket names it.
     let adopt_ecid = !named && options.install.is_none();
+    // An unfinished update's journal is settled before the disk is read.
+    if options.undo_journal.is_some() {
+        devices.preboot = devices.preboot.take().map(super::update::settle);
+    }
     let built = devices.preboot.take().map(|partition| {
         from_disk(
             partition,
@@ -797,6 +878,18 @@ fn open_storage(handoff: &'static Handoff, options: &Options, host: &mut OpenedH
     });
     let (backing, nor) = match backing {
         Some(partition) if state_in_storage => {
+            // The Mac's disk and its machine state go back together.
+            let partition = match options.undo_journal.is_some() {
+                true => super::update::guard(
+                    partition,
+                    options.update_restore,
+                    restore::inventory(handoff)
+                        .ok()
+                        .map(|manifest| manifest.product_build.clone())
+                        .as_deref(),
+                ),
+                false => partition,
+            };
             let (namespace, state) = nor::split(partition);
             (Some(namespace), Some(state))
         }
@@ -866,6 +959,48 @@ struct Processors {
     sender: crate::apic::Apic,
 }
 
+/// The package's power budget in milliwatts, zero where none was read, and
+/// the FADT's profile, `u32::MAX` without one: what [`start_platform`] read
+/// for [`balance_processors`].
+static PACKAGE_BUDGET: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PM_PROFILE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Make the balanced HWP request on the boot processor, and have every
+/// processor that starts later make it. Only on the boot processor, before
+/// the others start.
+fn ask_balanced() {
+    stela_boot_core::host_performance::INTEL_BALANCED
+        .store(true, core::sync::atomic::Ordering::Relaxed);
+    // SAFETY: CPL0 on the boot processor before any other processor starts;
+    // nothing else writes its P-state registers.
+    unsafe {
+        stela_boot_core::host_performance::request_again(&mut host::pmu::PerformanceRegisters)
+    };
+}
+
+/// Decide whether the cores leave part of a low package power limit to the
+/// integrated GPU (`stela_boot_core::cpu_balance`), once the GPU that draws
+/// is chosen and before the other processors ask for their speed.
+fn balance_processors(options: &Options) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let facts = stela_boot_core::cpu_balance::Facts {
+        pm_profile: u8::try_from(PM_PROFILE.load(Relaxed)).ok(),
+        budget: Some(PACKAGE_BUDGET.load(Relaxed)).filter(|&budget| budget != 0),
+        integrated_i915: super::gpu::INTEGRATED_I915_DRAWS.load(Relaxed),
+    };
+    let decision = stela_boot_core::cpu_balance::decide(options, facts);
+    output::arguments(format_args!("{}", decision.line()));
+    if stela_boot_core::host_performance::asks_by_hwp()
+        && stela_boot_core::cpu_balance::watches(options, facts)
+    {
+        stela_boot_core::cpu_balance::WATCHING.store(true, Relaxed);
+        output::arguments(format_args!("{}", stela_boot_core::cpu_balance::WATCH_LINE));
+    }
+    if decision.on() && !stela_boot_core::host_performance::INTEL_BALANCED.load(Relaxed) {
+        ask_balanced();
+    }
+}
+
 /// Start the other host processors over the guest's RAM, and run the
 /// bounded diagnostics that stop on them.
 fn start_processors(boot: Boot<'_>, host: &mut OpenedHost) -> Processors {
@@ -879,6 +1014,7 @@ fn start_processors(boot: Boot<'_>, host: &mut OpenedHost) -> Processors {
         ram: ref worker_ram,
         ..
     } = *host;
+    balance_processors(options);
     crate::status::begin("Starting the other host processors");
     // The boot processor no longer runs alone; its counter keeps watching
     // its own work until the machine starts (`step_watchdog::retire`).
@@ -1115,7 +1251,7 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
     let Storage {
         backing,
         source,
-        host_nor,
+        mut host_nor,
         nor_image,
         sep_state,
         board_flash,
@@ -1153,6 +1289,64 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
                     "macOS"
                 }
             ));
+        }
+    }
+    // macOS's own Wi-Fi hardware: on by default where the guest network's
+    // host adapter is a Wi-Fi chip, off elsewhere, as the options say
+    // (`stela_boot_core::wifi_native`), and off by default after an earlier
+    // boot's macOS panicked in its drivers (`wifi_native::panic_record`).
+    // The board below then places the root complex (`stela_soc::apcie`).
+    // Set in the boot's own tree like the sleep refusal below.
+    let wifi_native = stela_boot_core::wifi_native::choose(
+        wifi_native_asked(options),
+        guest_network
+            .as_ref()
+            .filter(|network| !network.absent())
+            .map(network::GuestNetwork::wireless),
+        handoff.wifi_native_earlier,
+    );
+    if let Some(line) = wifi_native.line() {
+        output::arguments(format_args!("{line}"));
+    }
+    if let Some(line) = wifi_native.record_line() {
+        output::arguments(format_args!("{line}"));
+    }
+    if let Some(assigned) = &mut assigned
+        && let Some(stage) = native_wifi_stage(wifi_native)
+    {
+        // Checked against the board built below and the placement of its
+        // root complex: a path the Mac's hardware refuses falls back to the
+        // USB Ethernet bridge instead of stopping.
+        match stela_loader::devices::admit_native_wifi_checked(
+            &mut assigned.tree,
+            stage,
+            &mut hidden_devices,
+            |tree, hidden| {
+                stela_loader::devices::board_accepts_placing(tree, hidden, |board| {
+                    mount::pcie_placement(board).map_err(|error| error.to_string())
+                })
+            },
+        ) {
+            Ok(notes) => {
+                super::native_wifi_presented();
+                // macOS's Wi-Fi interface has an address made from the host
+                // station's, which the USB Ethernet adapter keeps.
+                if let Some(network) = &guest_network {
+                    stela_loader::devices::set_wifi_address(&mut assigned.tree, network.mac().0);
+                }
+                output::arguments(format_args!(
+                    "WIFI NATIVE {stage:?}: Apple's PCIe root complex and its port 0 are \
+                     presented ({} DeviceTree changes)\n",
+                    notes.len()
+                ));
+                for note in notes {
+                    output::arguments(format_args!("WIFI NATIVE dt {note}\n"));
+                }
+            }
+            Err(reason) => output::arguments(format_args!(
+                "WIFI NATIVE off: {reason}; macOS's network is the USB Ethernet bridge, as with \
+                 --no-wifi-native\n"
+            )),
         }
     }
     // Set in the boot's own tree, not the bundle's, so no bundle revision
@@ -1279,6 +1473,13 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
     cpu.state.x[0] = x0;
     let now = stela_engine::machine::Host::counter(&mut bare);
     hardware_step("place-devices");
+    let lent_bluetooth = host_bluetooth
+        .as_ref()
+        .and_then(bluetooth::HostBluetooth::lent_address);
+    let last_bluetooth = match host_nor.as_mut() {
+        Some(nor) => nor.bluetooth_address(lent_bluetooth),
+        None => lent_bluetooth,
+    };
     let Placed {
         mut devices,
         restore_usb,
@@ -1296,7 +1497,9 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
             rtc_anchor: host_nor.as_ref().and_then(nor::HostNor::loaded_anchor),
             usb_disks,
             guest_mac: guest_network.as_ref().map(network::GuestNetwork::mac),
-            guest_bluetooth: host_bluetooth.as_ref().map(bluetooth::HostBluetooth::kind),
+            guest_bluetooth: host_bluetooth
+                .as_ref()
+                .map(|bluetooth| bluetooth.kind(last_bluetooth)),
             // As the disk-port count below reads it: only with host input.
             guest_trackpad: options
                 .guest_trackpad()
@@ -1636,6 +1839,7 @@ fn start_machine(boot: Boot<'_>, parts: MachineParts) -> ! {
         amx_model: options.amx_model().0,
         tlbi_keep: options.tlbi_keep(),
         share_aliases: options.share_aliases(),
+        refill_cap: options.refill_cap(),
         hle: stela_engine::hle::Config::boot(options.hle, &options.hle_off),
         tier2: super::tier2_options(options),
     };
@@ -2109,6 +2313,7 @@ fn place_devices(
                 bluetooth: placement.guest_bluetooth,
                 system_control: options.lid_sleep,
                 trackpad: placement.guest_trackpad,
+                audio: options.audio,
             },
             scanout,
             firmware: &firmware,
@@ -2714,6 +2919,7 @@ fn prepare_restore(
         (Some(_), false, true) => restore::Mode::DevelopmentInstall,
         (Some(_), false, false) => restore::Mode::Install,
         (Some(_), true, false) => restore::Mode::Update,
+        (Some(_), true, true) => restore::Mode::DevelopmentUpdate,
         (None, _, false) => restore::Mode::Study,
         _ => unreachable!("validated restore-mode combination"),
     };
@@ -2731,6 +2937,10 @@ fn prepare_restore(
             signer,
             fdr_storage,
             network: proxy_network,
+            kept: host_network
+                .as_ref()
+                .and_then(|network| network.as_ref().ok())
+                .cloned(),
             signing_network: matches!(host_network, Some(Ok(_))),
         },
     )
@@ -2931,11 +3141,22 @@ unsafe fn service_clock(
     }
 }
 
+/// The firmware takeover runs ([`start_platform`]): no log is open, the
+/// boot processor runs alone and no GPU driver has touched the screen.
+static TAKEOVER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether the firmware takeover runs, whose only record of a hang that no
+/// watchdog ends (system management code, an access that never completes)
+/// is what the screen shows.
+pub(crate) fn in_takeover() -> bool {
+    TAKEOVER.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// One part of the firmware takeover begins: the screen names it, a step
 /// watchdog stop inside it would name `stage`, and the watchdog's limit
 /// starts again when a second has passed since it last did.
 fn takeover_part(detail: &str, stage: &'static &'static str) {
-    crate::status::progress(detail);
+    crate::status::progress_shown(detail);
     super::step_watchdog::stage(stage);
     super::step_watchdog::progress();
 }
@@ -2998,23 +3219,25 @@ fn report_power_limits(
         // SAFETY: CPUID.06H:EAX[6] enumerates the register; reading has no
         // effect.
         .then(|| unsafe { stela_boot_core::host_clock::PACKAGE_THERM_STATUS.read() });
-    output::arguments(format_args!(
-        "{}",
-        intel_line(IntelPackage {
-            units: host::pmu::read(0x606),
-            limit,
-            mmio_limit,
-            info: host::pmu::read(0x614),
-            temperature_target: host::pmu::read(0x1a2),
-            package_status,
-        })
-    ));
+    let package = IntelPackage {
+        units: host::pmu::read(0x606),
+        limit,
+        mmio_limit,
+        info: host::pmu::read(0x614),
+        temperature_target: host::pmu::read(0x1a2),
+        package_status,
+    };
+    PACKAGE_BUDGET.store(
+        package.budget().unwrap_or(0),
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    output::arguments(format_args!("{}", intel_line(package)));
 }
 
 fn start_platform(
     handoff: &'static Handoff,
     host_owner: &mut host::HostOwner,
-    options: &Options,
+    options: &mut Options,
     native_processors: Option<&'static crate::native_smp::firmware::Capture>,
 ) -> Platform {
     // The owned MMIO permission the host devices' services map through. A
@@ -3024,6 +3247,7 @@ fn start_platform(
     // A freeze here was a screen that stopped after the step before with
     // nothing named (issue 36), so this is a step and names its parts.
     crate::status::begin("Taking over the PC's devices from the firmware");
+    TAKEOVER.store(true, core::sync::atomic::Ordering::Relaxed);
     super::aml::follow_brightness_keys(options.brightness_keys);
     // Before the lid's device is found, which reports what follows it.
     super::lid::configure(
@@ -3161,6 +3385,17 @@ fn start_platform(
     // The step watchdog's stop names this step: its AML calls are bounded
     // (`aml::bounded`), but an access that never completes is not.
     takeover_part("ACPI tables", &ACPI_TABLES);
+    // ACPI hardware mode: a laptop by its FADT's profile runs it unless
+    // --no-acpi-hardware; another PC only with --acpi-hardware. The laptop
+    // features read whether it runs (`take_laptop_features`).
+    let pm_profile = native_mmio.and_then(|mmio| stela_boot_core::laptop::pm_profile(mmio.fadt()));
+    PM_PROFILE.store(
+        pm_profile.map_or(u32::MAX, u32::from),
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    let hardware = stela_boot_core::acpi_hardware::decide(options, pm_profile);
+    options.acpi_hardware = hardware.on();
+    output::arguments(format_args!("{}", hardware.line()));
     // Loaded before the PCI census, so PCI ports whose slot power firmware
     // left off are powered on before it (`pci_power`) and the census sees
     // what lies below them; hardware mode follows the census.
@@ -3180,15 +3415,34 @@ fn start_platform(
     if let Some(acpi) = host_acpi {
         // As an operating system does before it looks for any device.
         static ACPI_DEVICES: &str = "initializing the firmware's ACPI devices (_INI)";
-        super::step_watchdog::stage(&ACPI_DEVICES);
+        takeover_part("ACPI devices", &ACPI_DEVICES);
         acpi.initialize_devices();
     }
+    static ACPI_PROCESSORS: &str = "reading the processors' idle states through ACPI";
+    takeover_part("ACPI processors", &ACPI_PROCESSORS);
     crate::native_idle::install(
         host_acpi.and_then(|acpi| acpi.processor_idle(crate::native_idle::capabilities())),
+        options.io_cstates,
     );
+    super::power::report_smi_sources(handoff.power.as_ref(), handoff.tsc_hz);
     if let (Some(acpi), Some(mmio)) = (host_acpi, native_mmio) {
         takeover_part("PCI ports", &PCI_PORTS);
         super::pci_power::power_on_ports(acpi, mmio, handoff.tsc_hz);
+    }
+    let amd_cpu = {
+        let vendor = core::arch::x86_64::__cpuid(0);
+        (vendor.ebx, vendor.edx, vendor.ecx) == (0x6874_7541, 0x6974_6e65, 0x444d_4163)
+    };
+    // On AMD, with hardware mode or without, before the census: the path
+    // proven on the FA608PP without it, whose policy needs no EC handler,
+    // and the only one where AML's PCI configuration writes are admitted, so
+    // AMD firmware (`\_SB.ALIB`) can write the Root Complex SMN mailbox. A
+    // laptop now runs hardware mode by default, which must not move it.
+    let asus_pre_census = amd_cpu;
+    if let Some(acpi) = host_acpi
+        && asus_pre_census
+    {
+        acpi.set_asus_thermal_policy(options.asus_mode(), true);
     }
     report_power_limits(host_acpi, native_mmio, handoff.root);
     // Retire the configuration census and park the contained function owners
@@ -3326,13 +3580,18 @@ fn start_platform(
         _ => None,
     };
     if let Some(acpi) = host_acpi {
-        acpi.activate(prepared_sci);
-        // After hardware mode, where it runs, so an EC whose RAM is reached
-        // through its operation region is installed; it needs none.
-        acpi.set_asus_thermal_policy(options.asus_mode());
+        // A start that fails or does not finish falls back, said in one
+        // line, and the laptop features read that it does not run.
+        acpi.activate(prepared_sci, hardware);
+        // On Intel laptops, after `activate` so an EC whose RAM is reached
+        // through its operation region is installed where hardware mode runs.
+        if !asus_pre_census {
+            acpi.set_asus_thermal_policy(options.asus_mode(), false);
+        }
     }
     super::step_watchdog::clear_stage();
     super::step_watchdog::leave();
+    TAKEOVER.store(false, core::sync::atomic::Ordering::Relaxed);
     crate::status::done("");
     Platform {
         acpi: host_acpi,
@@ -3565,7 +3824,17 @@ fn take_laptop_features(
                 options.guest_network,
                 options.input,
                 true,
+                // The speaker never takes the trackpad's port: the mount
+                // drops it when the hub is full.
+                false,
             ),
+        hardware: laptop::hardware(
+            match host_acpi {
+                Some(acpi) => acpi.hardware_active(),
+                None => false,
+            },
+            options,
+        ),
     };
     let plan = laptop::plan(options, facts);
     plan.apply(options);
@@ -3616,6 +3885,7 @@ fn start_devices(
             && options.hosted_reims_base.is_none()
             && translation_store.is_none()
             && fdr_partition.is_none()
+            && options.undo_journal.is_none()
         {
             output::arguments(format_args!("{}", stela_boot_core::laptop::UNREAD));
             (
@@ -3656,18 +3926,41 @@ fn start_devices(
                 crate::status::info(&stela_boot_core::work_status::foreground(reason));
             }
             crate::status::begin("Starting the PC's disks and USB devices");
+            // APST off on every NVMe disk where asked, or after a start whose
+            // log shows one fell off PCIe (`nvme_power`).
+            {
+                let fell =
+                    crate::stop_record::from_previous_boot(stela_boot_core::nvme_power::fell_off);
+                if let Some(line) =
+                    stela_boot_core::nvme_power::line(options.nvme_apst_off, fell.as_ref())
+                {
+                    output::arguments(format_args!("{line}"));
+                    stela_drivers::storage::nvme::set_apst_off(true);
+                }
+            }
             // Every admitted input is owned or a boot owner.
             // No probe callback can borrow this dispatcher stack on timeout.
             let owned_targets: Vec<_> = targets.iter().map(|target| (**target).clone()).collect();
             let owned_preboot = options.preboot.clone();
+            let owned_journal = options.undo_journal;
             let owned_usb = options.usb_storage.clone();
-            let owned_wifi = wifi_network(handoff, options);
+            let owned_wifi = wifi_network(handoff, options)
+                .or_else(|| scan_only_wifi(handoff, options, wants_network));
+            // A scan-only Wi-Fi chip is the guest's adapter only when no
+            // other adapter is (`GuestNetwork::open`).
+            let wifi_scan_only = owned_wifi
+                .as_ref()
+                .is_some_and(stela_drivers::net::wifi::network::Network::is_scan_only);
+            let owned_iphone_tethering = options.iphone_tethering;
             let owned_writes = disk_writes(handoff);
             let external = options.external_disks.then(|| {
                 stela_soc::machine::UsbCables::disk_ports(
                     options.guest_network,
                     options.input,
                     options.guest_trackpad().is_some(),
+                    // Disks come before the speaker, which the mount drops
+                    // when the hub has no port left.
+                    false,
                 )
                 .saturating_sub(owned_usb.len())
             });
@@ -3678,11 +3971,14 @@ fn start_devices(
             let captures = handoff.storage.captures;
             let mmio = *native_mmio;
             let medium_partition = options.install_source;
+            let store_esp = options.store_esp;
             let log_partition = handoff.log_partition.map(Guid);
             let usb4_approved = options.usb4_approved.clone();
             let boot_disk = handoff.boot_disk().map(alloc::string::String::from);
             let device_skips = handoff.device_skips;
             let device_needs = handoff.device_needs;
+            let audio = options.audio;
+            let usb_audio = options.usb_audio;
             // Each PCI function's start has its own budget
             // (`stela_drivers::probe::DEVICE_START_US`) and is given up past
             // it; this whole bound only catches a stall outside every
@@ -3711,14 +4007,19 @@ fn start_devices(
                             medium: medium_partition,
                             preboot: owned_preboot.as_ref(),
                             store: translation_store,
+                            store_esp,
                             log: log_partition,
                             fdr: fdr_partition,
+                            journal: owned_journal,
                             usb_disks: &owned_usb,
                             wifi: owned_wifi.as_ref(),
+                            iphone_tethering: owned_iphone_tethering,
                             external,
                             boot_disk: boot_disk.as_deref(),
                             device_skips,
                             device_needs,
+                            audio,
+                            usb_audio,
                         },
                     )
                 }
@@ -3746,7 +4047,8 @@ fn start_devices(
                 store,
                 log,
                 fdr,
-                inputs,
+                journal,
+                mut inputs,
                 mut links,
                 network_account,
                 gpus,
@@ -3762,11 +4064,17 @@ fn start_devices(
                 .unwrap_or_else(|error| output::fatal(error))
                 .unwrap_or_else(|refused| {
                     let error = refused.refusal;
-                    output::arguments(format_args!("host storage refusal: {error}\n"));
+                    let passed = storage::check_passed();
+                    if !passed {
+                        output::arguments(format_args!("host storage refusal: {error}\n"));
+                    }
                     // The USB's log, when its disk was found, keeps the
                     // step's lines before the stop.
                     if let Some(log) = refused.log {
                         crate::log_file::resume(log);
+                    }
+                    if passed {
+                        output::finished(&error.to_string());
                     }
                     output::fatal(format_args!("host storage could not be opened: {error}"))
                 });
@@ -3780,6 +4088,10 @@ fn start_devices(
                 host_acpi,
                 mmio,
             );
+            // Whether the PC runs on its battery, which the choice of the
+            // Intel driver reads (`intel_driver::kept_on_battery`).
+            #[cfg(feature = "intel")]
+            let on_battery = power.ac.as_ref().and_then(|ac| ac.online()) == Some(false);
             if let Some(acpi) = host_acpi {
                 acpi.retain_power(power);
             }
@@ -3806,6 +4118,11 @@ fn start_devices(
             if let Some(log) = log {
                 crate::log_file::resume(log);
             }
+            // The update's undo journal, in files of the stick's data
+            // partition (`update::journal`).
+            if let Some(journal) = journal {
+                super::update::keep_stick(journal);
+            }
             let work = kernel_work.inspect_err(|reason| {
                 if options.boots_macos() {
                     crate::status::warn(&stela_boot_core::work_status::gpu_without_work(reason));
@@ -3813,11 +4130,24 @@ fn start_devices(
             });
             #[cfg(feature = "nvk")]
             gpu::display::set_hybrid_scanout(options.hybrid_scanout());
-            gpu::link::choose(options.gpu_aspm());
+            gpu::link::choose(
+                options,
+                host_firmware
+                    .as_deref()
+                    .map(|catalog| catalog as &dyn stela_drivers::firmware::Provider),
+            );
             #[cfg(feature = "nvk")]
             stela_drivers::gpu::metal::capabilities::set_strict_families(
                 options.gpu_strict_families,
             );
+            #[cfg(feature = "nvk")]
+            stela_drivers::gpu::metal::capabilities::set_ordered_blends(options.gpu_order_blends);
+            if options.gpu_order_blends {
+                output::arguments(format_args!(
+                    "GPU BLENDS ordered with barriers ({})\n",
+                    stela_boot_core::options::GPU_ORDER_BLENDS
+                ));
+            }
             if options.gpu_strict_families {
                 output::arguments(format_args!(
                     "GPU FAMILIES strict ({}): a GPU without multisampled storage images stays \
@@ -3828,6 +4158,29 @@ fn start_devices(
             #[cfg(feature = "intel")]
             {
                 gpu::intel_guc::set_setting(options.i915_guc());
+                // `--intel-gpu-driver xe`: before the census, so every
+                // choice of a stack, the claim's among them, sees it. A start
+                // after one whose i915 probe never finished has xe drive the
+                // GPU too, as Linux binds xe where i915's probe fails, and
+                // keeps it while on battery, unless `--intel-gpu-driver`
+                // names a driver.
+                let choice = options.intel_gpu_driver();
+                let hung = crate::stop_record::from_previous_boot(|previous| {
+                    use stela_boot_core::intel_driver::{hung_i915_probe, kept_on_battery};
+                    hung_i915_probe(previous).or_else(|| kept_on_battery(previous, on_battery))
+                });
+                if let Some(hung) = &hung {
+                    output::arguments(format_args!(
+                        "{}",
+                        stela_boot_core::intel_driver::fallback_line(choice, hung)
+                    ));
+                }
+                let after_hang =
+                    stela_boot_core::intel_driver::after_hung_probe(choice, hung.as_ref());
+                stela_boot_core::intel_driver::set_xe_after_hung_probe(after_hang);
+                stela_drivers::gpu::i915::set_xe_in_place(
+                    choice == stela_boot_core::intel_driver::Choice::Xe || after_hang,
+                );
                 gpu::intel_guc::set_earlier(handoff.intel_guc_earlier);
             }
             #[cfg(all(feature = "nvk", feature = "intel"))]
@@ -3870,7 +4223,10 @@ fn start_devices(
                 gpu::serve(
                     handoff.screen.map(|screen| screen.resolution()),
                     firmware.as_deref(),
-                    options.display_size,
+                    gpu::Sizing {
+                        setting: options.display_setting(),
+                        ram: handoff.host_ram,
+                    },
                     &mut fallback,
                 );
                 gpu::panel_brightness(host_acpi);
@@ -3926,7 +4282,24 @@ fn start_devices(
             // install needs it, and the guest takes one of the others.
             let network = wants_network.then(|| {
                 crate::status::begin("Getting a network address");
-                network::HostNetwork::open(&mut links, host_clock, handoff, options)
+                let opened = network::HostNetwork::open(&mut links, host_clock, handoff, options);
+                // An install has nothing to do without one, so it waits for
+                // a cable or a phone where it stopped before.
+                let opened = match (opened, host_usb.as_mut()) {
+                    (Err(refusal), Some(usb)) if options.install.is_some() => {
+                        network::HostNetwork::wait_for_one(
+                            refusal,
+                            &mut links,
+                            usb,
+                            &mut inputs.devices,
+                            host_clock,
+                            handoff,
+                            options,
+                        )
+                    }
+                    (opened, _) => opened,
+                };
+                opened
                     .inspect(|network| crate::status::done(network.describe()))
                     .map(|network| network::Shared(Rc::new(RefCell::new(network))))
                     .inspect_err(|error| {
@@ -3960,6 +4333,7 @@ fn start_devices(
                 true => network::GuestNetwork::open(
                     &mut links,
                     options.wifi_prefer.as_deref().or(options.ssid.as_deref()),
+                    wifi_scan_only,
                 )
                 .inspect_err(|error| {
                     output::arguments(format_args!("guest network refusal: {error}\n"));
@@ -3977,7 +4351,19 @@ fn start_devices(
                              adapter is free for it",
                     );
                 })
-                .ok(),
+                .ok()
+                // An installed macOS gets an Ethernet port with no link, so
+                // a phone's USB tethering can connect it later. A start
+                // whose own client holds the PC's adapter is an install,
+                // which keeps what it had.
+                .or_else(|| {
+                    network.is_none().then(|| {
+                        network::GuestNetwork::unplugged(
+                            network::unplugged_station(options.ecid),
+                            handoff.root,
+                        )
+                    })
+                }),
                 false => {
                     adapters.extend(links.devices.iter().map(|device| {
                         network::adapter_account(device.location(), "started, not used")
@@ -3992,7 +4378,10 @@ fn start_devices(
                 medium,
                 preboot,
                 if options.input {
-                    Some(input::HostInput::new(inputs))
+                    Some(input::HostInput::new(
+                        inputs,
+                        options.trackpad == Some(stela_boot_core::options::GuestTrackpad::Off),
+                    ))
                 } else {
                     // Unused devices are released where their registers and
                     // DMA pages are mapped, as the adapters are.
@@ -4020,6 +4409,61 @@ fn start_devices(
         fdr: fdr_device,
         hosted_reims,
     }
+}
+
+/// What the boot's options ask of macOS's own Wi-Fi hardware.
+fn wifi_native_asked(options: &Options) -> stela_boot_core::wifi_native::Asked {
+    stela_boot_core::wifi_native::Asked {
+        chip: options.wifi_native,
+        port: options.wifi_native_port,
+        off: options.no_wifi_native,
+    }
+}
+
+/// The PCIe Wi-Fi stage of `choice`: the BCM4387 function, the neutral
+/// one, or none.
+fn native_wifi_stage(
+    choice: stela_boot_core::wifi_native::Choice,
+) -> Option<stela_loader::devices::NativeWifi> {
+    use stela_boot_core::wifi_native::Stage;
+    use stela_loader::devices::NativeWifi;
+    Some(match choice.stage? {
+        Stage::Chip => NativeWifi::Chip,
+        Stage::Port => NativeWifi::Port,
+    })
+}
+
+/// With no Wi-Fi network set, the one the PC's Wi-Fi chips start with so
+/// that macOS's own Wi-Fi menu can join a network
+/// (`stela_boot_core::wifi_native::scan_only`): none to join, scans only.
+/// None where the chips stay untouched as before.
+fn scan_only_wifi(
+    handoff: &Handoff,
+    options: &Options,
+    host_client: bool,
+) -> Option<stela_drivers::net::wifi::network::Network> {
+    if !stela_boot_core::wifi_native::scan_only(
+        stela_boot_core::wifi_native::turned_off(
+            wifi_native_asked(options),
+            handoff.wifi_native_earlier,
+        ),
+        options.guest_network,
+        host_client,
+        false,
+    ) {
+        return None;
+    }
+    output::arguments(format_args!(
+        "HOST Wi-Fi no network set: a supported Wi-Fi chip starts scanning only, for macOS's \
+         own Wi-Fi menu (--no-wifi-native leaves it off)\n"
+    ));
+    let country = options
+        .wifi_country
+        .as_deref()
+        .and_then(|code| code.as_bytes().try_into().ok());
+    Some(stela_drivers::net::wifi::network::Network::scan_only(
+        country,
+    ))
 }
 
 fn hosted_reims_placement(
@@ -4105,7 +4549,8 @@ fn prepare_hosted_reims(
             counter: host::gpu_signals,
         }
     });
-    let (transport, [registers, region, doorbells]) = work
+    // The outer device's wire version, and the apertures, through whichever way it was opened.
+    let (transport, [registers, region, doorbells], outer_version) = work
         .call_owned(DEVICES_START_US, move || {
             let native = services::Services::new(mmio, remappers, acpi, heap, clock, usb4_approved);
             if let Some(expected_region) = direct_region {
@@ -4116,14 +4561,17 @@ fn prepare_hosted_reims(
                     event_signal,
                 )?;
                 let bases = transport.bases()?;
-                Ok((Some(transport), bases))
+                let version = transport.wire_version();
+                Ok((Some(transport), bases, version))
             } else if retain {
                 let transport =
                     reims_hosted::PciTransport::open_with_signal(&native, address, event_signal)?;
                 let bases = transport.bases()?;
-                Ok((Some(transport), bases))
+                let version = transport.wire_version();
+                Ok((Some(transport), bases, version))
             } else {
-                reims_hosted::PciTransport::probe(&native, address).map(|bases| (None, bases))
+                reims_hosted::PciTransport::probe_wire(&native, address)
+                    .map(|(version, bases)| (None, bases, version))
             }
         })
         .unwrap_or_else(|error| output::fatal(format_args!("hosted Reims probe work: {error}")))
@@ -4138,7 +4586,8 @@ fn prepare_hosted_reims(
         ));
     }
     output::arguments(format_args!(
-        "HOST Reims PCI {address}: wire v2 via BAR0={registers:#x} BAR2={region:#x} BAR4={doorbells:#x}\n"
+        "HOST Reims PCI {address}: wire v{outer_version} (guest told v{}) via BAR0={registers:#x} BAR2={region:#x} BAR4={doorbells:#x}\n",
+        stela_contracts::reims_hosted::INNER_VERSION
     ));
     transport
 }

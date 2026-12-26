@@ -175,6 +175,8 @@ pub struct Device<B: Backend, C: Compiler> {
     /// The most deferred bytes that only held work kept ([`DeviceMemory`]).
     peak_pinned: u64,
     allocated: u64,
+    /// The guest RAM among `allocated`.
+    imported: resources::Imported,
     /// Display layers composed from a device copy of their planes.
     display_copies: u64,
     /// The allocations that ran out of memory ([`reclaim`]).
@@ -189,6 +191,9 @@ pub struct Device<B: Backend, C: Compiler> {
     /// An integrated GPU's share of RAM: the platform's probe of it, and
     /// what the device saw at its first allocation ([`share`]).
     share: Option<share::Budget>,
+    /// A discrete GPU's probe of the RAM it may take past its VRAM
+    /// ([`share::spills`]).
+    spill: Option<share::SpillProbe>,
     resources: resources::Resources,
     pipelines: pipelines::Pipelines,
     execution_sets: execution_sets::ExecutionSets,
@@ -213,6 +218,9 @@ pub struct Device<B: Backend, C: Compiler> {
     /// Who owned the GPU addresses of whole allocations, for a lost
     /// device's report.
     book: memory_book::MemoryBook,
+    /// Render pipelines whose creation goes on in the background
+    /// ([`crate::metal::deferred::COMPILING`]).
+    background: pipelines::Background,
 }
 
 /// What a device holds at one moment.
@@ -404,11 +412,13 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             release_serial: None,
             peak_pinned: 0,
             allocated: 0,
+            imported: resources::Imported::default(),
             display_copies: 0,
             shortage: reclaim::Shortage::default(),
             host_calls: None,
             memory_cap: crate::metal::vulkan::physical::VRAM_CAP,
             share: share::budget(share::probe(), unified),
+            spill: share::spill_probe(unified),
             resources: resources::Resources::default(),
             pipelines: pipelines::Pipelines::default(),
             execution_sets: execution_sets::ExecutionSets::default(),
@@ -420,6 +430,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             unreported: Vec::new(),
             timing: Recorder::default(),
             book: memory_book::MemoryBook::default(),
+            background: pipelines::Background::default(),
         })
     }
 
@@ -618,6 +629,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         {
             self.book.learn_address(memory, va);
         }
+        self.imported.remove(memory);
         let kept = self.backend.kept_bound(memory);
         self.book.free(memory, self.completed, kept);
         self.backend.destroy(object);

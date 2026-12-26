@@ -93,6 +93,8 @@ pub enum Error {
     DuplicateTlbiKeep,
     ShareAliases,
     DuplicateShareAliases,
+    RefillCap,
+    DuplicateRefillCap,
     DuplicateTlbiVerifyCheck,
     HostCore,
     DuplicateHostCore,
@@ -107,6 +109,8 @@ pub enum Error {
     DuplicateHostCursor,
     I915Guc,
     DuplicateI915Guc,
+    IntelGpuDriver,
+    DuplicateIntelGpuDriver,
     DuplicateAudioHpet,
     DuplicateNativePciIoapic,
     MissingAudioMode,
@@ -143,6 +147,10 @@ pub enum Error {
     AmxNative,
     DuplicateAmxNative,
     DuplicateHle,
+    DuplicateAudio,
+    DuplicateUsbAudio,
+    DuplicateNoAudio,
+    DuplicateNoBluetoothLend,
     HleId,
     Constraint(Constraint),
     Target {
@@ -182,6 +190,7 @@ pub enum Constraint {
     NativePciIoapicExclusive,
     LidSleepDependency,
     TrackpadDependency,
+    UsbAudioDependency,
     CoreTrial,
 }
 impl Error {
@@ -220,7 +229,7 @@ impl Error {
             Self::DuplicateCodeWindow => "--code-window must occur once",
             Self::TimerDelay => "--timer-delay-us needs microseconds from 100 to 100000",
             Self::DuplicateTimerDelay => "--timer-delay-us must occur once",
-            Self::DisplaySize => "--display-size needs WIDTHxHEIGHT, such as 1920x1080",
+            Self::DisplaySize => "--display-size needs WIDTHxHEIGHT, such as 1920x1080, or native",
             Self::MissingRestoreSource => "missing restore source partition",
             Self::DuplicateRestoreSource => "duplicate restore source",
             Self::MissingRestoreManifest => "missing restore manifest path",
@@ -274,6 +283,8 @@ impl Error {
             Self::DuplicateTlbiKeep => "duplicate --tlbi-keep",
             Self::ShareAliases => "--share-aliases takes on or off",
             Self::DuplicateShareAliases => "duplicate --share-aliases",
+            Self::RefillCap => "--refill-cap needs pages from 0 to 8192",
+            Self::DuplicateRefillCap => "duplicate --refill-cap",
             Self::DuplicateTlbiVerifyCheck => "duplicate --tlbi-verify-check",
             Self::HostCore => "--host-core takes on or off",
             Self::DuplicateHostCore => "duplicate --host-core",
@@ -288,6 +299,8 @@ impl Error {
             Self::DuplicateHostCursor => "duplicate --host-cursor",
             Self::I915Guc => "--i915-guc takes auto, off or on",
             Self::DuplicateI915Guc => "duplicate --i915-guc",
+            Self::IntelGpuDriver => "--intel-gpu-driver takes auto, i915 or xe",
+            Self::DuplicateIntelGpuDriver => "duplicate --intel-gpu-driver",
             Self::DuplicateAudioHpet => "duplicate audio HPET handoff",
             Self::DuplicateNativePciIoapic => "duplicate native PCI IOAPIC handoff",
             Self::MissingAudioMode => "missing audio check mode",
@@ -328,6 +341,10 @@ impl Error {
             }
             Self::DuplicateAmxNative => "duplicate --amx-native",
             Self::DuplicateHle => "--hle and --hle-off each occur once",
+            Self::DuplicateAudio => "--audio occurs once",
+            Self::DuplicateUsbAudio => "--usb-audio occurs once",
+            Self::DuplicateNoAudio => "--no-audio occurs once",
+            Self::DuplicateNoBluetoothLend => "--no-bluetooth-lend occurs once",
             Self::HleId => {
                 "--hle-off needs distinct routines separated by commas: memmove, bzero, memset, memcmp or strlen"
             }
@@ -357,9 +374,7 @@ impl Constraint {
                 "--install requires --bundle, --storage and --nor; refuses --restore-study, --preboot and --survey"
             }
             Self::UpdateDependency => "--update-restore applies to --install",
-            Self::DevelopmentRestore => {
-                "--development-restore requires an erase --install and refuses --update-restore"
-            }
+            Self::DevelopmentRestore => "--development-restore requires --install",
             Self::VerifyDependency => "--verify-on-read applies to --install and --restore-study",
             Self::PrebootSelection => {
                 "--boot-volume, --boot-command, --safe-boot, --maintenance-write, --upgrade, --paired-recovery and --system-recovery \
@@ -376,6 +391,7 @@ impl Constraint {
                 "--native-pci-own-ioapic requires the normal system platform path"
             }
             Self::LidSleepDependency => "--lid-sleep requires --lid method",
+            Self::UsbAudioDependency => "--usb-audio requires --audio or --input",
             Self::TrackpadDependency => {
                 "--trackpad needs --input: the trackpad sits on the native keyboard and pointer's hub"
             }

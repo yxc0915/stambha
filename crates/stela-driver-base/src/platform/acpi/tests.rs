@@ -207,6 +207,33 @@ fn device_initialization_runs_ini_once_and_crs_then_holds_the_i2c_connection() {
     session.shutdown().unwrap();
 }
 
+/// The firmware's `_INI` asking `_OSI ("Windows 2012")` is what Linux's
+/// `acpi_osi_is_win8` reads to prefer a GPU's own backlight over ACPI
+/// video; a later session starts from none asked.
+#[test]
+fn the_latest_windows_osi_asked_is_kept_per_session() {
+    let _serial = TEST_SERIAL.lock().unwrap();
+    let mut dsdt = include_bytes!("fixtures/namespace.aml").to_vec();
+    dsdt.extend_from_slice(&touchpad_aml());
+    let length = dsdt.len() as u32;
+    dsdt[4..8].copy_from_slice(&length.to_le_bytes());
+    checksum(&mut dsdt, 9);
+    let (provider, _) = fixture_dsdt(dsdt);
+    // SAFETY: test provider owns all services; singleton serialized.
+    let session = unsafe { Session::start(provider, Mode::InterpreterOnly) }.unwrap();
+    assert_eq!(session.osi_windows(), 0);
+    session.initialize_devices().unwrap();
+    // ACPI_OSI_WIN_8.
+    assert_eq!(session.osi_windows(), 0x0c);
+    session.shutdown().unwrap();
+    let (provider, _) = fixture();
+    // SAFETY: as above.
+    let session = unsafe { Session::start(provider, Mode::InterpreterOnly) }.unwrap();
+    session.initialize_devices().unwrap();
+    assert_eq!(session.osi_windows(), 0);
+    session.shutdown().unwrap();
+}
+
 #[test]
 fn a_status_is_named_as_acpica_names_it() {
     assert_eq!(Error(5).name(), Some("AE_NOT_FOUND"));
@@ -390,7 +417,7 @@ fn processors_and_their_cst_come_from_objects_and_devices() {
     let granted = processors[0].0.osc(&[0; 16], 1, &[0, 0x31a]).unwrap();
     assert_eq!(granted, Ok(std::vec![0, 0x31a]));
     let declaration = session
-        .processor_idle(processor::capabilities(true))
+        .processor_idle(processor::capabilities(true, false))
         .unwrap();
     assert_eq!(
         declaration.handshake,
@@ -413,6 +440,58 @@ fn processors_and_their_cst_come_from_objects_and_devices() {
         })
         .collect();
     assert_eq!(apics, [(0, Some(Ok(2))), (3, None)]);
+    session.shutdown().unwrap();
+}
+
+/// Intel's reference firmware, as the ThinkPad T14 Gen 1's `GCAP` has it:
+///
+/// ```asl
+/// OperationRegion (SMIP, SystemIO, 0xB2, One)
+/// Field (SMIP, ByteAcc, NoLock, Preserve) { IOB2, 8 }
+/// Processor (CPU0, 1, 0x410, 6) {
+///     Method (_OSC, 4) {
+///         CreateDWordField (Arg3, 4, CAP0)
+///         If (LNot (And (CAP0, 0x1000))) { Store (0x27, IOB2) }
+///         Return (Arg3)
+///     }
+/// }
+/// ```
+#[test]
+fn a_processor_with_hwp_is_declared_without_the_firmwares_smi() {
+    let _serial = TEST_SERIAL.lock().unwrap();
+    let mut osc = b"_OSC\x04\x8a\x6b\x0a\x04CAP0".to_vec();
+    osc.extend(package(
+        &[0xa0],
+        b"\x92\x7bCAP0\x0b\x00\x10\x00\x70\x0a\x27IOB2",
+    ));
+    osc.extend_from_slice(&[0xa4, 0x6b]);
+    let mut processor = b"CPU0\x01\x10\x04\x00\x00\x06".to_vec();
+    processor.extend(package(&[0x14], &osc));
+    let mut scope = b"\\_SB_".to_vec();
+    scope.extend_from_slice(b"\x5b\x80SMIP\x01\x0a\xb2\x01");
+    scope.extend(package(&[0x5b, 0x81], b"SMIP\x01IOB2\x08"));
+    scope.extend(package(&[0x5b, 0x83], &processor));
+    let mut dsdt = include_bytes!("fixtures/namespace.aml").to_vec();
+    dsdt.extend(package(&[0x10], &scope));
+    let length = dsdt.len() as u32;
+    dsdt[4..8].copy_from_slice(&length.to_le_bytes());
+    checksum(&mut dsdt, 9);
+    let mut madt = table(b"APIC", 52, 5);
+    madt[44..52].copy_from_slice(&[0, 8, 1, 0, 1, 0, 0, 0]);
+    checksum(&mut madt, 9);
+    let (provider, counts) = fixture_tables(dsdt, std::vec![madt]);
+    // SAFETY: test provider owns all services; singleton serialized.
+    let session = unsafe { Session::start(provider, Mode::InterpreterOnly) }.unwrap();
+    let hwp = session
+        .processor_idle(processor::capabilities(true, true))
+        .unwrap();
+    assert_eq!(hwp.handshake, processor::Handshake::Osc);
+    assert_eq!(counts.port_writes.load(Ordering::SeqCst), 0);
+    // Without the bit the same firmware makes the call.
+    session
+        .processor_idle(processor::capabilities(true, false))
+        .unwrap();
+    assert_ne!(counts.port_writes.load(Ordering::SeqCst), 0);
     session.shutdown().unwrap();
 }
 

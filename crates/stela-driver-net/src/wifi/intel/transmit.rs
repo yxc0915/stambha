@@ -82,6 +82,7 @@ pub struct Prepared {
     payload: Vec<u8>,
     mpdu_bytes: u16,
     header_bytes: usize,
+    amsdu: bool,
     host_rate: Option<u32>,
 }
 /// The `rate_n_flags` encoding a firmware's commands and notifications share.
@@ -103,7 +104,7 @@ pub(crate) fn rate_format(fw: &Firmware<'_>, family: Family) -> Result<RateForma
     let expected = match family {
         Family::Ax200 => 9..=9,
         Family::Ax210 => 10..=10,
-        Family::Bz | Family::Sc => 11..=12,
+        Family::Bz | Family::Sc => 10..=12,
     };
     if !expected.contains(&tx.command_version) {
         return Err(Error::CommandVersion(tx.command_version));
@@ -111,8 +112,9 @@ pub(crate) fn rate_format(fw: &Firmware<'_>, family: Family) -> Result<RateForma
     let tlc = lookup(5, 0xf7)?.notification_version;
     let rx = lookup(0, 0xc1)?.notification_version;
     // iwlmld reads only format 3, and this firmware has no RX_NO_DATA_NOTIF
-    // for ops.c to check.
-    if family >= Family::Bz {
+    // for ops.c to check. A Bz MAC with a radio before Wi-Fi 7 has iwlmvm's
+    // TX_CMD 10, and the AX210 family's format 2 with it.
+    if family >= Family::Bz && tx.command_version >= 11 {
         return if tlc >= 4 && rx >= 6 && tx.notification_version >= 9 {
             Ok(RateFormat::V3)
         } else {
@@ -191,11 +193,13 @@ impl Prepared {
         let flags = u16::from(use_host) | if parameters.firmware_encryption { 0 } else { 2 };
         let mut bytes = alloc::vec![0; if family == Family::Ax200 {20} else {28}];
         bytes[..2].copy_from_slice(&(mpdu.len() as u16).to_le_bytes());
-        // `iwl_mvm_tx_csum`: the MAC header's length in words, the padding the
-        // transport adds after a header of odd words, and whether it is an A-MSDU.
+        let amsdu = qos && mpdu[24] & 0x80 != 0;
+        // `iwl_mvm_tx_csum`: the MAC header's length in words, and either that
+        // it is an A-MSDU or the padding the transport adds after a header of
+        // odd words, never both.
         let offload = (header_bytes as u16 / 2) << 8
-            | u16::from(qos) << 13
-            | u16::from(qos && mpdu[24] & 0x80 != 0) << 14;
+            | u16::from(qos && !amsdu) << 13
+            | u16::from(amsdu) << 14;
         if family == Family::Ax200 {
             bytes[2..4].copy_from_slice(&offload.to_le_bytes());
             bytes[4..8].copy_from_slice(&u32::from(flags).to_le_bytes());
@@ -213,6 +217,7 @@ impl Prepared {
             payload: mpdu[header_bytes..].to_vec(),
             mpdu_bytes: mpdu.len() as u16,
             header_bytes,
+            amsdu,
             host_rate: rate,
         })
     }
@@ -236,12 +241,16 @@ impl Prepared {
         let mut command = alloc::vec![0x1c, 0];
         command.extend(sequence.to_le_bytes());
         command.extend(&self.command_and_mac);
-        // `iwl_txq_gen2_build_tx`: TB1 ends on a dword; the device skips the
-        // pad after a QoS header.
-        command.resize(
-            FIRST_TB_BYTES + (command.len() - FIRST_TB_BYTES).next_multiple_of(4),
-            0,
-        );
+        // `iwl_txq_gen2_build_tx`: TB1 ends on a dword, and the device skips
+        // the pad after a QoS header. An A-MSDU has none: its first subframe
+        // follows the header, or the firmware loses its place in the FIFO and
+        // asserts 0xEDC on the next command.
+        if !self.amsdu {
+            command.resize(
+                FIRST_TB_BYTES + (command.len() - FIRST_TB_BYTES).next_multiple_of(4),
+                0,
+            );
+        }
         debug_assert!(self.header_bytes <= command.len());
         Ok(Encoded {
             family: self.family,

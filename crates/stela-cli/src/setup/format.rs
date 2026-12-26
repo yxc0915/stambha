@@ -101,6 +101,7 @@ pub(crate) fn layout(
     let table = Table {
         disk_guid: guid()?,
         slots: Default::default(),
+        names: Default::default(),
         partitions: vec![esp.clone(), data.clone()],
     };
     let table = gpt::encode(disk, &table)
@@ -370,6 +371,8 @@ mod tests {
         let clusters = (total - 32 - 2 * fat_sectors) / 64;
         assert!(fat_sectors * 128 >= clusters + 2);
         assert!(volume_label("STELA").is_ok());
+        // The name a new stick's volume gets fits a FAT label.
+        assert!(volume_label(super::super::create::USB_VOLUME).is_ok());
         assert!(volume_label("TOO LONG NAME").is_err());
         assert!(volume_label("bad/name").is_err());
     }

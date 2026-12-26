@@ -4068,7 +4068,6 @@ fn a_position_independent_block_runs_as_compiled_at_each_address_of_its_page() {
     );
 }
 
-
 /// A self-loop's branch onto its terminal skips the rest of the body, so
 /// the next iteration cannot rely on a range check that rest made: the
 /// body's later copy checks the base again, where a body without the

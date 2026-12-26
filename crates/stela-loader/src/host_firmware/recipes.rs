@@ -253,6 +253,7 @@ enum Consumer {
     },
     IntelRsa,
     IntelTlv,
+    IntelRom,
     Wifi,
     Nouveau,
     #[cfg(any(feature = "xe-port", feature = "i915-port"))]
@@ -585,6 +586,152 @@ pub const INTEL_RSA: &[Recipe] = &[
         license: &INTEL_LICENSE,
         consumer: Consumer::IntelRsa,
     },
+    // Jefferson Peak's, the Wireless-AC 9560/9462 (8087:0aaa, variant
+    // 0x11, hardware revision 0x10, firmware revision 1), which italiano's
+    // i7-8560U asked for (0.6.5 test 4, 2026-12-06): with none its
+    // controller stayed in its boot loader and the guest had the model.
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: INTEL_RSA_REVISION,
+            member: "intel/ibt-17-16-1.sfi",
+            length: 653852,
+            sha256: "a47758dcf9091bd09779127f64cf105d5f3f85fc8aff251fabf0d5c27e088224",
+        },
+        license: &INTEL_LICENSE,
+        consumer: Consumer::IntelRsa,
+    },
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: INTEL_RSA_REVISION,
+            member: "intel/ibt-17-16-1.ddc",
+            length: 14,
+            sha256: "a251dac7382530032a8e74460edc5e22212437f70c5f57be101fb19e637aa5a8",
+        },
+        license: &INTEL_LICENSE,
+        consumer: Consumer::IntelRsa,
+    },
+    // The AX201's (8087:0026, variant 0x13), which lecionder's i7-11800H
+    // and YTBrokenPC183 asked for (2026-11-25 to 11-30); linux-firmware has
+    // it at the TLV files' revision, not at the one above, and links the
+    // AX201's other loader names to it ([`select_intel_rsa`]). Its DDC is
+    // ibt-0040-0041's, byte for byte.
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-19-0-4.sfi",
+            length: 801412,
+            sha256: "2e6a2027b9eeb3aa94255f10752bb828077739104b8be6769c7500322edddfd6",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelRsa,
+    },
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-19-0-4.ddc",
+            length: 9,
+            sha256: "fe272982577efdc289cfe3e8bedafca607c0b7d6c9df1aab1880e22ef930d077",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelRsa,
+    },
+    // The Wireless-AC 9260's (8087:0025, variant 0x12), by its two hardware
+    // revisions, and the Wireless 8265's and 8260's (8087:0a2b, variants 12
+    // and 11), which btintel names by the device revision instead. The
+    // driver took these USB IDs and found no file, so it failed at each
+    // boot. The 9260's DDCs are the AX201's and the 9560's, byte for byte.
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-18-16-1.sfi",
+            length: 675500,
+            sha256: "a0604a0685a322e0ab2c3bd019bf862498c7b2b440ca6f515e0c8d7f849ac517",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelRsa,
+    },
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-18-16-1.ddc",
+            length: 9,
+            sha256: "fe272982577efdc289cfe3e8bedafca607c0b7d6c9df1aab1880e22ef930d077",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelRsa,
+    },
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-18-0-1.sfi",
+            length: 625216,
+            sha256: "43f033a45d3e594ca135eba95774d7e15ab7f5f868eecc20e14724cb9200a4cd",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelRsa,
+    },
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-18-0-1.ddc",
+            length: 14,
+            sha256: "a251dac7382530032a8e74460edc5e22212437f70c5f57be101fb19e637aa5a8",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelRsa,
+    },
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-12-16.sfi",
+            length: 584092,
+            sha256: "75b8b8cc10abd616a96066bce9ce62be80ebc293d6a4e9a0a11c3ecc5d3ca373",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelRsa,
+    },
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-12-16.ddc",
+            length: 14,
+            sha256: "3ca252ad20e8f76d6d906536bf9e5abe6654c657183584a48e90a0dcf40ac4d5",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelRsa,
+    },
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-11-5.sfi",
+            length: 586916,
+            sha256: "62e0ffb26d8f04adb5b9a2838ec7c60840bdabb38c024a98b905b991ed08e000",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelRsa,
+    },
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-11-5.ddc",
+            length: 18,
+            sha256: "9e57302abc15ac991b71350705c4b5060f69c7111813bc5034704f6edea30872",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelRsa,
+    },
 ];
 
 /// At [`WIFI_FIRMWARE_REVISION`], Intel's license file lives under `LICENSES/`
@@ -596,6 +743,45 @@ const INTEL_TLV_LICENSE: Artifact = Artifact {
     length: 2040,
     sha256: "5181b0b51efc79d5acb2c9bb92042878fdbad97a92114d4ab5e32e2b5b52fce4",
 };
+const fn intel_rom(member: &'static str, length: usize, sha256: &'static str) -> Recipe {
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member,
+            length,
+            sha256,
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelRom,
+    }
+}
+
+/// The patches of Stone Peak's ROM, the Bluetooth of the Wireless 3165 and
+/// 7265 (8087:0a2a): one for each ROM version linux-firmware names, and the
+/// default Linux takes for any other.
+pub const INTEL_ROM: &[Recipe] = &[
+    intel_rom(
+        "intel/ibt-hw-37.8.10-fw-1.10.2.27.d.bseq",
+        31056,
+        "c5a52ca5ef578669cf3696096541f2608ba12af792dccf32a9accaa806964f94",
+    ),
+    intel_rom(
+        "intel/ibt-hw-37.8.10-fw-1.10.3.11.e.bseq",
+        39295,
+        "25c925605ebb06751719a17543f4421f7dc26c5f4074abce0ec6fbe67feeb8e1",
+    ),
+    intel_rom(
+        "intel/ibt-hw-37.8.10-fw-22.50.19.14.f.bseq",
+        46893,
+        "4a95c20b26d159452c56ef888a18c6e08f9b71611d2cd66d02c6e2725767de61",
+    ),
+    intel_rom(
+        "intel/ibt-hw-37.8.bseq",
+        96,
+        "d2b42d7456fdb70cead060b4e169135f4872339a3335db5734a6f0f1626aaf43",
+    ),
+];
 pub const INTEL_TLV: &[Recipe] = &[
     Recipe {
         image: Artifact {
@@ -615,6 +801,127 @@ pub const INTEL_TLV: &[Recipe] = &[
             member: "intel/ibt-0040-0041.ddc",
             length: 9,
             sha256: "fe272982577efdc289cfe3e8bedafca607c0b7d6c9df1aab1880e22ef930d077",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelTlv,
+    },
+    // Meteor Lake's core (Magnetor) with the AX211's Garfield Peak radio
+    // (8087:0033), which cranberry314's Core Ultra 5 125H asked for
+    // (2026-12-05); its DDC is ibt-0040-0041's, byte for byte.
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-0180-0041.sfi",
+            length: 826428,
+            sha256: "0e925583b92c63915fb38246d2ef312a0c3152f18a97a3ab914fda0555848fc7",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelTlv,
+    },
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-0180-0041.ddc",
+            length: 9,
+            sha256: "fe272982577efdc289cfe3e8bedafca607c0b7d6c9df1aab1880e22ef930d077",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelTlv,
+    },
+    // Arrow Lake's BlazarU core with the Wi-Fi 7 Fillmore Peak radio
+    // (8087:0037), which a Core Ultra 9 285H asked for (2026-12-05).
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-0093-0291.sfi",
+            length: 985652,
+            sha256: "2b4671c49992845877541e0d780bff77ea6f6a02134b5503d1b4531367397f0f",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelTlv,
+    },
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-0093-0291.ddc",
+            length: 4,
+            sha256: "e0fb10fe29f60607d6507ced3f697492d9611f62c4765feaee59c4bd4101d3e7",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelTlv,
+    },
+    // The file linux-firmware links ibt-1040-4150 to, which an AX201-class
+    // controller (8087:0026) asked for by that name in someone12345656657's
+    // boot (2026-12-02) ([`select_intel_tlv`]): ibt-0040-0041's bytes.
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-1040-0041.sfi",
+            length: 721052,
+            sha256: "f14d059858623283f9e1bca3c9f5c5edc272cf538959d8f194327e3a9af5a75a",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelTlv,
+    },
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-1040-0041.ddc",
+            length: 9,
+            sha256: "fe272982577efdc289cfe3e8bedafca607c0b7d6c9df1aab1880e22ef930d077",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelTlv,
+    },
+    // The discrete AX210's (8087:0032) and BE200's (8087:0036): the driver
+    // took both USB IDs and found no file. The DDCs are ibt-0040-0041's and
+    // ibt-0093-0291's, byte for byte.
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-0041-0041.sfi",
+            length: 713524,
+            sha256: "2e5f11ecc302e10dba51e9e07babef1b6d5c2a2359c695f1a23836552271d906",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelTlv,
+    },
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-0041-0041.ddc",
+            length: 9,
+            sha256: "fe272982577efdc289cfe3e8bedafca607c0b7d6c9df1aab1880e22ef930d077",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelTlv,
+    },
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-0291-0291.sfi",
+            length: 978976,
+            sha256: "ab04144f4b05dbd7baa2e3b0def81b87e27652accc35193582468f570f606018",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelTlv,
+    },
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-0291-0291.ddc",
+            length: 4,
+            sha256: "e0fb10fe29f60607d6507ced3f697492d9611f62c4765feaee59c4bd4101d3e7",
         },
         license: &INTEL_TLV_LICENSE,
         consumer: Consumer::IntelTlv,
@@ -640,6 +947,16 @@ const MEDIATEK_LICENSE: Artifact = Artifact {
 const MT7925_BLUETOOTH_LICENSE: Artifact = Artifact {
     revision: MT7925_BLUETOOTH_REVISION,
     ..MEDIATEK_LICENSE
+};
+
+/// `LICENCE.broadcom_bcm43xx`, which linux-firmware's WHENCE names for the
+/// brcmfmac PCIe images ("Redistributable").
+const BROADCOM_WIFI_LICENSE: Artifact = Artifact {
+    source: LINUX_FIRMWARE,
+    revision: WIFI_FIRMWARE_REVISION,
+    member: "LICENSES/LICENCE.broadcom_bcm43xx",
+    length: 4178,
+    sha256: "b16056fc91b82a0e3e8de8f86c2dac98201aa9dc3cbd33e8d38f1b087fcec30d",
 };
 
 const fn wifi(
@@ -670,6 +987,12 @@ const fn mediatek_wifi(member: &'static str, length: usize, sha256: &'static str
 /// Each image the Intel driver asks for, with the PNVM beside it. The driver
 /// names a bare file, as `iwlwifi` does.
 pub const INTEL_WIFI: &[Recipe] = &[
+    // The Wireless-AC 3165's, `IWL7265D_UCODE_API_MAX`.
+    intel_wifi(
+        "intel/iwlwifi/iwlwifi-7265D-29.ucode",
+        1036312,
+        "c52bcaa0595f64d5fb32b7db3dd4b832ea7bf78f1037bcafc19d9c0f5c5c617e",
+    ),
     intel_wifi(
         "intel/iwlwifi/iwlwifi-cc-a0-77.ucode",
         1368100,
@@ -689,6 +1012,28 @@ pub const INTEL_WIFI: &[Recipe] = &[
         "intel/iwlwifi/iwlwifi-QuZ-a0-hr-b0-77.ucode",
         1406720,
         "39d79587dd035bc84172b6bcf6de81217560088b0ceb06304d5121ba56db8d83",
+    ),
+    // Jefferson Peak's, the integrated Wireless-AC 9560, 9462 and 9461 on the
+    // MACs of the AX201 and the AX211 (`cfg/rf-jf.c`, API 77 alone).
+    intel_wifi(
+        "intel/iwlwifi/iwlwifi-Qu-b0-jf-b0-77.ucode",
+        1323296,
+        "b66c0551a5c6c3db23d32d05914ee5450ed1af98e4c4723d04906db443cc9c5e",
+    ),
+    intel_wifi(
+        "intel/iwlwifi/iwlwifi-Qu-c0-jf-b0-77.ucode",
+        1323312,
+        "d54ea577cc799b2e53b55fc320f6d9b6742d6582af7359fed21c89495d315077",
+    ),
+    intel_wifi(
+        "intel/iwlwifi/iwlwifi-QuZ-a0-jf-b0-77.ucode",
+        1323320,
+        "5a9aef304c60d92b26878bf0c7e0c138776b71e5ce772de2f0fb7455d5340478",
+    ),
+    intel_wifi(
+        "intel/iwlwifi/iwlwifi-so-a0-jf-b0-77.ucode",
+        1446036,
+        "9dccba0a8ba98483cb8385398d013b693b5b37cbff9402763ba215cc4921386c",
     ),
     intel_wifi(
         "intel/iwlwifi/iwlwifi-so-a0-hr-b0-89.ucode",
@@ -736,6 +1081,26 @@ pub const INTEL_WIFI: &[Recipe] = &[
         "2da92f02418fbde8d8210eb582d9697faa222f8ee2da229e29b8a108ea5c4c5c",
     ),
     intel_wifi(
+        "intel/iwlwifi/iwlwifi-bz-b0-gf-a0-100.ucode",
+        1837584,
+        "9055e8a3605c59bf52122b171fe0888a2be3c0eaaab096cfdd4e71e441dcd429",
+    ),
+    intel_wifi(
+        "intel/iwlwifi/iwlwifi-bz-b0-gf-a0.pnvm",
+        55208,
+        "f9d1db89359af5426d4b912eddbccc29260c98991ea2b5be07154519198f3572",
+    ),
+    intel_wifi(
+        "intel/iwlwifi/iwlwifi-bz-b0-hr-b0-100.ucode",
+        1584768,
+        "e89e6aacde17f7d270a4c7772ef2981ee46fc74638bef1477af02820482c6de0",
+    ),
+    intel_wifi(
+        "intel/iwlwifi/iwlwifi-bz-b0-hr-b0.pnvm",
+        1788,
+        "9c6bfcd07d6e15711eb8e5e7aba83018999c2d65079fe38997641001c0a46eeb",
+    ),
+    intel_wifi(
         "intel/iwlwifi/iwlwifi-gl-c0-fm-c0-c106.ucode",
         2134660,
         "39a016632105fb327ba45f084a9d7f3775f3d238c20830ec9825d1773affde4d",
@@ -761,6 +1126,26 @@ pub const MEDIATEK_WIFI: &[Recipe] = &[
         "mediatek/WIFI_RAM_CODE_MT7961_1.bin",
         792036,
         "b94217a951518a9c14095765f367bc5dd7698f2dc033941d6f18fc2ebd6a2ab9",
+    ),
+    mediatek_wifi(
+        "mediatek/WIFI_MT7961_patch_mcu_1a_2_hdr.bin",
+        100384,
+        "a766c4e39815e554c80ce5b1596095ff283a60db93356679fecd6494f71cee23",
+    ),
+    mediatek_wifi(
+        "mediatek/WIFI_RAM_CODE_MT7961_1a.bin",
+        802808,
+        "3edec74ffe341b917e7fa4ddb2b68851411f2416555f10619a5900fa4b141e6c",
+    ),
+    mediatek_wifi(
+        "mediatek/WIFI_MT7902_patch_mcu_1_1_hdr.bin",
+        119328,
+        "d73ba9e982f781221a2b9f10c42031f20a9dce046929fc0d55c791a417efe30a",
+    ),
+    mediatek_wifi(
+        "mediatek/WIFI_RAM_CODE_MT7902_1.bin",
+        716944,
+        "b5958ac72c71fb8405e080f52d378d02b484812b9f1010c8843727056bbfc998",
     ),
     mediatek_wifi(
         "mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin",
@@ -816,6 +1201,25 @@ const REALTEK_WIFI_LICENSE: Artifact = Artifact {
     sha256: "a61351665b4f264f6c631364f85b907d8f8f41f8b369533ef4021765f9f3b62e",
 };
 
+/// The BCM4350's two brcmfmac images, one per chip revision range
+/// (`stela_drivers::net::wifi::broadcom::Chip::firmware`). Experimental: the
+/// BCM4350 FullMAC station (`stela_drivers::probe::native::broadcom_wifi`)
+/// loads the one its chip revision names.
+pub const BROADCOM_WIFI: &[Recipe] = &[
+    wifi(
+        "brcm/brcmfmac4350c2-pcie.bin",
+        623304,
+        "423c2373faf403ce39c822312f8f4810e63f5b67ea62bfd60552af119591b115",
+        &BROADCOM_WIFI_LICENSE,
+    ),
+    wifi(
+        "brcm/brcmfmac4350-pcie.bin",
+        626140,
+        "5691d1e0ceb70baf18efb7a0ec6cb84feb9edd2d0700c525b42930c4e7e4b845",
+        &BROADCOM_WIFI_LICENSE,
+    ),
+];
+
 pub const REALTEK_WIFI: &[Recipe] = &[
     wifi(
         "rtw88/rtw8822c_fw.bin",
@@ -849,10 +1253,11 @@ pub const REALTEK_WIFI: &[Recipe] = &[
     ),
 ];
 
-/// The Realtek USB Bluetooth driver's RTL8852CU files at linux-firmware
-/// 59f9fc2, under the rtlwifi notice: btrtl's `rtl8852cu_fw_v2.bin` and
-/// `rtl8852cu_fw.bin` (btrtl.c:1196-1209, :1563-1565) and the 8761BU's empty
-/// config, which WHENCE links `rtl_bt/rtl8852cu_config.bin` to.
+/// The Realtek USB Bluetooth driver's files at linux-firmware 59f9fc2,
+/// under the rtlwifi notice: btrtl's `rtl8852cu_fw_v2.bin` and
+/// `rtl8852cu_fw.bin` (btrtl.c:1196-1209, :1563-1565), the 8761BU's empty
+/// config, which WHENCE links `rtl_bt/rtl8852cu_config.bin` and
+/// `rtl8852bu_config.bin` to, then the 8761BU's, 8822B's and 8852BU's own.
 pub const REALTEK_BLUETOOTH: &[Recipe] = &[
     wifi(
         "rtl_bt/rtl8852cu_fw_v2.bin",
@@ -870,6 +1275,30 @@ pub const REALTEK_BLUETOOTH: &[Recipe] = &[
         "rtl_bt/rtl8761bu_config.bin",
         6,
         "6c28a3f07c6a30ed208c4b64862a23f02b7d93543ea980edd24df16bab45095f",
+        &REALTEK_WIFI_LICENSE,
+    ),
+    wifi(
+        "rtl_bt/rtl8761bu_fw.bin",
+        44484,
+        "1d7a9597349ad89344fa16c1913d3e39e9a12e966e417ca16871bc79bbe59edb",
+        &REALTEK_WIFI_LICENSE,
+    ),
+    wifi(
+        "rtl_bt/rtl8822b_fw.bin",
+        51176,
+        "eecef2c3b2ff03c3a41292a93a25eca6f4ec38eb4a7491a3651b530be89a04fc",
+        &REALTEK_WIFI_LICENSE,
+    ),
+    wifi(
+        "rtl_bt/rtl8822b_config.bin",
+        14,
+        "ea082136d5285655372e3805cd50d961bd7d42085c6fc1058a115a7e844df9c1",
+        &REALTEK_WIFI_LICENSE,
+    ),
+    wifi(
+        "rtl_bt/rtl8852bu_fw.bin",
+        129733,
+        "c2b0d34a4ff8a8ea136993f0dc4ba657522d84231b4094c2a53cda39afc91c57",
         &REALTEK_WIFI_LICENSE,
     ),
 ];
@@ -1381,6 +1810,27 @@ pub fn require_wifi(inventory: &mut Inventory, vendor: u16, device: u16) -> Resu
                 "mediatek/WIFI_RAM_CODE_MT7961_1.bin",
             ],
         ),
+        (0x14e4, 0x43a3) => (
+            "broadcom-wifi",
+            "pci:14e4:43a3",
+            &["brcm/brcmfmac4350c2-pcie.bin", "brcm/brcmfmac4350-pcie.bin"],
+        ),
+        (0x14c3, 0x7920) => (
+            "wifi-mt792x",
+            "pci:14c3:7920",
+            &[
+                "mediatek/WIFI_MT7961_patch_mcu_1a_2_hdr.bin",
+                "mediatek/WIFI_RAM_CODE_MT7961_1a.bin",
+            ],
+        ),
+        (0x14c3, 0x7902) => (
+            "wifi-mt792x",
+            "pci:14c3:7902",
+            &[
+                "mediatek/WIFI_MT7902_patch_mcu_1_1_hdr.bin",
+                "mediatek/WIFI_RAM_CODE_MT7902_1.bin",
+            ],
+        ),
         (0x14c3, 0x7922 | 0x0616) | (0x0b48, 0x7922) => (
             "wifi-mt792x",
             "pci:14c3:7922",
@@ -1428,6 +1878,8 @@ pub fn require_wifi(inventory: &mut Inventory, vendor: u16, device: u16) -> Resu
 /// has no recipe, so an MA MAC with an HR radio needs the observed inventory.
 fn intel_wifi_images(device: u16) -> &'static [&'static str] {
     match device {
+        // Wireless-AC 3165.
+        0x3165 | 0x3166 => &["iwlwifi-7265D-29.ucode"],
         // AX200.
         0x2723 => &["iwlwifi-cc-a0-77.ucode"],
         // AX210.
@@ -1439,17 +1891,28 @@ fn intel_wifi_images(device: u16) -> &'static [&'static str] {
             "iwlwifi-Qu-b0-hr-b0-77.ucode",
             "iwlwifi-Qu-c0-hr-b0-77.ucode",
             "iwlwifi-QuZ-a0-hr-b0-77.ucode",
+            "iwlwifi-Qu-b0-jf-b0-77.ucode",
+            "iwlwifi-Qu-c0-jf-b0-77.ucode",
+            "iwlwifi-QuZ-a0-jf-b0-77.ucode",
         ],
         // So and Ma MACs.
         0x7af0 | 0x7f70 | 0x51f0 | 0x54f0 | 0x7a70 | 0x51f1 | 0x2729 | 0x7e40 => &[
             "iwlwifi-so-a0-hr-b0-89.ucode",
+            "iwlwifi-so-a0-jf-b0-77.ucode",
             "iwlwifi-so-a0-gf-a0-89.ucode",
             "iwlwifi-so-a0-gf-a0.pnvm",
             "iwlwifi-ma-b0-gf-a0-89.ucode",
             "iwlwifi-ma-b0-gf-a0.pnvm",
         ],
-        // Bz MACs.
-        0xa840 | 0x7740 | 0x4d40 => &["iwlwifi-bz-b0-fm-c0-c106.ucode", "iwlwifi-bz-b0-fm-c0.pnvm"],
+        // Bz MACs, with a Wi-Fi 7, AX211 or AX201 radio.
+        0xa840 | 0x7740 | 0x4d40 => &[
+            "iwlwifi-bz-b0-fm-c0-c106.ucode",
+            "iwlwifi-bz-b0-fm-c0.pnvm",
+            "iwlwifi-bz-b0-gf-a0-100.ucode",
+            "iwlwifi-bz-b0-gf-a0.pnvm",
+            "iwlwifi-bz-b0-hr-b0-100.ucode",
+            "iwlwifi-bz-b0-hr-b0.pnvm",
+        ],
         // Sc MACs.
         0xe440 | 0xe340 | 0xd340 | 0x6e70 | 0xd240 => &["iwlwifi-sc-a0-fm-c0-c106.ucode"],
         _ => &[],
@@ -1500,6 +1963,17 @@ fn select_mediatek_wifi(request: &Request) -> Option<&'static Recipe> {
         .find(|recipe| recipe.image.member == request.name)
 }
 
+/// The Broadcom FullMAC driver's request: one of its chip's images under
+/// the chip's binding (`stela_drivers::net::wifi::broadcom`).
+fn select_broadcom_wifi(request: &Request) -> Option<&'static Recipe> {
+    if request.target.hardware != "pci:14e4:43a3" || request.target.revision != "linux-firmware" {
+        return None;
+    }
+    BROADCOM_WIFI
+        .iter()
+        .find(|recipe| recipe.image.member == request.name)
+}
+
 /// The MediaTek USB Bluetooth driver's request: the image its live device,
 /// ROM and flavor registers select (`mediatek::identity::Identity::select`).
 fn select_mediatek_bluetooth(request: &Request) -> Option<&'static Recipe> {
@@ -1543,11 +2017,12 @@ fn select_mediatek_bluetooth(request: &Request) -> Option<&'static Recipe> {
 
 /// The Realtek USB Bluetooth driver's request
 /// (`stela_drivers::usb::bluetooth::realtek::Identity`): its USB label, and
-/// a revision label whose stock-ROM readings name the chip. Only the
-/// RTL8852CU's (hci 0x0c/0x000c, lmp_subver 0x8852, key 0) are pinned:
-/// `_v2.bin` under the EPATCH v2 driver, `.bin` under the v1 driver, and
-/// under either its config, which binds the file WHENCE links it to. The
-/// driver selects the ROM's patch from the file itself.
+/// a revision label whose stock-ROM readings name the chip, as the driver
+/// requires them of each chip (btrtl's `ic_id_table`): HCI and LMP versions,
+/// key 0, and the files btrtl asks for, `_v2.bin` and the RTL8852BU's under
+/// the EPATCH v2 driver and every other under the v1 driver. A config the
+/// WHENCE links binds the file it is linked to. The driver selects the
+/// ROM's patch from the file itself.
 fn select_realtek_bluetooth(request: &Request) -> Option<&'static Recipe> {
     let usb: Vec<_> = request.target.hardware.split(':').collect();
     if usb.len() != 4 || usb[0] != "usb" || !usb[1..].iter().all(|f| hex_field(f, 4)) {
@@ -1562,28 +2037,44 @@ fn select_realtek_bluetooth(request: &Request) -> Option<&'static Recipe> {
     let [label, hci, lmp, manufacturer, register, rom, security] = fields[..] else {
         return None;
     };
-    let lmp = lmp
-        .strip_prefix("lmp-")
-        .and_then(|lmp| lmp.strip_suffix("-8852"))
-        .filter(|version| hex_field(version, 2));
+    let (version, chip) = lmp.strip_prefix("lmp-")?.split_once('-')?;
     let rom = rom.strip_prefix("rom-").filter(|rom| hex_field(rom, 2));
     let key = security
         .strip_prefix("security-00-")
         .filter(|second| hex_field(second, 2));
+    // btrtl acts on the RTL_CHIP_SUBVER register only when it reads 0x8822
+    // (btrtl.c:1089-1108), when a revision follows it and 0x000e is an
+    // 8822E; otherwise Read Local Version names the chip. An RTL8852CE
+    // combo reads 0xbeef there.
+    let (subversion, chip_revision) = register.strip_prefix("register-")?.split_once('-')?;
+    let register = hex_field(subversion, 4)
+        && if subversion == "8822" {
+            hex_field(chip_revision, 4) && chip_revision != "000e"
+        } else {
+            chip_revision == "none"
+        };
     if label != container
-        || hci != "hci-0c-000c"
         || manufacturer != "manufacturer-005d"
-        || register != "register-8852-none"
-        || lmp.is_none()
+        || !register
+        || !hex_field(version, 2)
         || rom.is_none()
         || key.is_none()
     {
         return None;
     }
-    let member = match (request.name.as_str(), container) {
-        ("rtl_bt/rtl8852cu_fw_v2.bin", "epatch-v2") => "rtl_bt/rtl8852cu_fw_v2.bin",
-        ("rtl_bt/rtl8852cu_fw.bin", "epatch-v1") => "rtl_bt/rtl8852cu_fw.bin",
-        ("rtl_bt/rtl8852cu_config.bin", _) => "rtl_bt/rtl8761bu_config.bin",
+    let name = request.name.strip_prefix("rtl_bt/")?;
+    let member = match (hci, chip, container, name) {
+        ("hci-0c-000c", "8852", "epatch-v2", "rtl8852cu_fw_v2.bin") => "rtl_bt/rtl8852cu_fw_v2.bin",
+        ("hci-0c-000c", "8852", "epatch-v1", "rtl8852cu_fw.bin") => "rtl_bt/rtl8852cu_fw.bin",
+        ("hci-0b-000b", "8852", "epatch-v2", "rtl8852bu_fw.bin") => "rtl_bt/rtl8852bu_fw.bin",
+        ("hci-0a-000b", "8761", "epatch-v1", "rtl8761bu_fw.bin") => "rtl_bt/rtl8761bu_fw.bin",
+        ("hci-07-000b", "8822", "epatch-v1", "rtl8822b_fw.bin") => "rtl_bt/rtl8822b_fw.bin",
+        ("hci-07-000b", "8822", "epatch-v1", "rtl8822b_config.bin") => "rtl_bt/rtl8822b_config.bin",
+        ("hci-0c-000c", "8852", _, "rtl8852cu_config.bin")
+        | ("hci-0b-000b", "8852", "epatch-v2", "rtl8852bu_config.bin")
+        | ("hci-0a-000b", "8761", "epatch-v1", "rtl8761bu_config.bin") => {
+            "rtl_bt/rtl8761bu_config.bin"
+        }
         _ => return None,
     };
     REALTEK_BLUETOOTH
@@ -1747,10 +2238,38 @@ fn select_intel_rsa(request: &Request) -> Option<&'static Recipe> {
     {
         return None;
     }
-    // These filenames are selected only by observed variant0x14/hw1/fw3.
-    // Keep every other exact boot-loader field verbatim in the manifest.
+    // The boot loader's variant, hardware revision and firmware revision
+    // name the file, as btintel names it for variants 0x11-0x14
+    // (`ibt-<variant>-<hardware>-<firmware>`, decimal), and the device
+    // revision for 0x0b and 0x0c (`ibt-<variant>-<device>`); only a pinned
+    // file answers. Keep every other exact boot-loader field verbatim in
+    // the manifest.
     let fields: Vec<_> = request.target.revision.split(':').collect();
-    if fields.len() != 11 || fields[..4] != ["37", "14", "01", "03"] {
+    if fields.len() != 11 || fields[0] != "37" {
+        return None;
+    }
+    let [variant, hardware, firmware] = [fields[1], fields[2], fields[3]].map(|field| {
+        hex_field(field, 2)
+            .then(|| u8::from_str_radix(field, 16).ok())
+            .flatten()
+    });
+    let (Some(variant), Some(hardware), Some(firmware)) = (variant, hardware, firmware) else {
+        return None;
+    };
+    let stem = match variant {
+        // The 8260 and 8265: the boot parameters' device revision.
+        0x0b | 0x0c => {
+            let device = fields[4]
+                .strip_prefix("dev-")
+                .filter(|field| hex_field(field, 4))?;
+            let device = u16::from_str_radix(device, 16).ok()?;
+            format!("intel/ibt-{variant}-{device}")
+        }
+        0x11..=0x14 => format!("intel/ibt-{variant}-{hardware}-{firmware}"),
+        _ => return None,
+    };
+    let suffix = request.name.strip_prefix(stem.as_str())?;
+    if !matches!(suffix, ".sfi" | ".ddc") {
         return None;
     }
     for (field, (prefix, count, digits)) in fields[4..].iter().zip([
@@ -1767,8 +2286,47 @@ fn select_intel_rsa(request: &Request) -> Option<&'static Recipe> {
             return None;
         }
     }
+    // linux-firmware's WHENCE links the AX201's other loader names to
+    // ibt-19-0-4, as Linux loads them.
+    let member = match stem.as_str() {
+        "intel/ibt-19-0-0" | "intel/ibt-19-0-1" | "intel/ibt-19-0-3" | "intel/ibt-19-16-4"
+        | "intel/ibt-19-32-0" | "intel/ibt-19-32-1" | "intel/ibt-19-32-4"
+        | "intel/ibt-19-240-1" | "intel/ibt-19-240-4" => format!("intel/ibt-19-0-4{suffix}"),
+        _ => request.name.clone(),
+    };
     INTEL_RSA.iter().find(|recipe| {
-        recipe.image.member == request.name && matches!(recipe.consumer, Consumer::IntelRsa)
+        recipe.image.member == member && matches!(recipe.consumer, Consumer::IntelRsa)
+    })
+}
+
+/// A legacy ROM's patch: the file its version names, as
+/// `btintel_legacy_rom_get_fw` names it, or its variant's default.
+fn select_intel_rom(request: &Request) -> Option<&'static Recipe> {
+    let release = request.target.hardware.strip_prefix("usb:8087:0a2a:")?;
+    if !hex_field(release, 4) {
+        return None;
+    }
+    let version = request.target.revision.strip_prefix("37:08:")?;
+    let (hardware, firmware) = version.split_once(":fw-")?;
+    let fields: Vec<_> = core::iter::once(hardware)
+        .chain(firmware.split('-'))
+        .map(|field| {
+            hex_field(field, 2)
+                .then(|| u8::from_str_radix(field, 16).ok())
+                .flatten()
+        })
+        .collect::<Option<_>>()?;
+    let [hardware, variant, revision, number, week, year] = fields[..] else {
+        return None;
+    };
+    let exact = format!(
+        "intel/ibt-hw-37.8.{hardware:x}-fw-{variant:x}.{revision:x}.{number:x}.{week:x}.{year:x}.bseq"
+    );
+    if request.name != exact && request.name != "intel/ibt-hw-37.8.bseq" {
+        return None;
+    }
+    INTEL_ROM.iter().find(|recipe| {
+        recipe.image.member == request.name && matches!(recipe.consumer, Consumer::IntelRom)
     })
 }
 
@@ -1779,7 +2337,9 @@ fn select_intel_tlv(request: &Request) -> Option<&'static Recipe> {
         || usb[1] != "8087"
         || !matches!(
             usb[2],
-            "0032" | "0033" | "0035" | "0036" | "0037" | "0038" | "0039" | "0040"
+            // The AX201's ID answers TLV on newer platforms, as btusb's
+            // combined setup reads it.
+            "0026" | "0032" | "0033" | "0035" | "0036" | "0037" | "0038" | "0039" | "0040"
         )
         || !hex_field(usb[3], 4)
     {
@@ -1789,8 +2349,21 @@ fn select_intel_tlv(request: &Request) -> Option<&'static Recipe> {
     if !hex_field(digest, 64) {
         return None;
     }
+    // linux-firmware's WHENCE (at WIFI_FIRMWARE_REVISION) links these names
+    // to ibt-1040-0041 and ibt-0040-0041, as Linux loads them: the AX201
+    // and AX203 CNVi radios' other CNVr steppings (4150, 1050) on Alder
+    // Lake, Raptor Lake and Comet Lake, which tyas0677's i5-12500
+    // (ibt-1040-1050), twelar's MSI GF63 and florentinity_'s Lenovo V15 G5
+    // (ibt-0040-4150) asked for on 0.6.6 and 0.6.7 with no file.
+    let member = match request.name.as_str() {
+        "intel/ibt-1040-4150.sfi" | "intel/ibt-1040-1050.sfi" => "intel/ibt-1040-0041.sfi",
+        "intel/ibt-1040-4150.ddc" | "intel/ibt-1040-1050.ddc" => "intel/ibt-1040-0041.ddc",
+        "intel/ibt-0040-4150.sfi" | "intel/ibt-0040-1050.sfi" => "intel/ibt-0040-0041.sfi",
+        "intel/ibt-0040-4150.ddc" | "intel/ibt-0040-1050.ddc" => "intel/ibt-0040-0041.ddc",
+        name => name,
+    };
     INTEL_TLV.iter().find(|recipe| {
-        recipe.image.member == request.name && matches!(recipe.consumer, Consumer::IntelTlv)
+        recipe.image.member == member && matches!(recipe.consumer, Consumer::IntelTlv)
     })
 }
 
@@ -1805,9 +2378,11 @@ pub fn recipe(request: &Request) -> Option<&'static Recipe> {
         "usb-rtl815x" => select_realtek_usb(request),
         "intel-bluetooth-usb-rsa" => select_intel_rsa(request),
         "intel-bluetooth-usb-tlv" => select_intel_tlv(request),
+        "intel-bluetooth-usb-rom" => select_intel_rom(request),
         "wifi-regulatory" => select_regulatory(request),
         "wifi-intel" => select_intel_wifi(request),
         "wifi-mt792x" => select_mediatek_wifi(request),
+        "broadcom-wifi" => select_broadcom_wifi(request),
         "mediatek-bluetooth-usb-mt79xx-v1" => select_mediatek_bluetooth(request),
         "realtek-bluetooth-usb-epatch-v1" | "realtek-bluetooth-usb-epatch-v2" => {
             select_realtek_bluetooth(request)
@@ -2724,6 +3299,199 @@ mod tests {
             let changed = Inventory::parse(&serde_json::to_vec(&changed_value).unwrap()).unwrap();
             assert!(Plan::select(&changed).is_err());
         }
+    }
+
+    /// A legacy ROM is answered by the file its own version names, or by the
+    /// default; never by another version's, and only for Stone Peak's ID.
+    #[test]
+    fn intel_rom_requests_get_their_versions_patch_or_the_default() {
+        let member = |name: &str, hardware: &str, revision: &str| {
+            let value = serde_json::json!({"schema":1,"complete":true,"requirements":[{
+                "name":name,"target":{"driver":"intel-bluetooth-usb-rom","hardware":hardware,
+                "revision":revision,"board":null},"minimum_bytes":7}]});
+            let observed = Inventory::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+            recipe(&observed.requests()[0]).map(|recipe| recipe.image.member)
+        };
+        let usb = "usb:8087:0a2a:0001";
+        for (revision, name) in [
+            (
+                "37:08:10:fw-01-10-02-27-0d",
+                "intel/ibt-hw-37.8.10-fw-1.10.2.27.d.bseq",
+            ),
+            (
+                "37:08:10:fw-01-10-03-11-0e",
+                "intel/ibt-hw-37.8.10-fw-1.10.3.11.e.bseq",
+            ),
+            (
+                "37:08:10:fw-22-50-19-14-0f",
+                "intel/ibt-hw-37.8.10-fw-22.50.19.14.f.bseq",
+            ),
+        ] {
+            assert_eq!(member(name, usb, revision), Some(name));
+            let default = "intel/ibt-hw-37.8.bseq";
+            assert_eq!(member(default, usb, revision), Some(default));
+            for other in INTEL_ROM.iter().map(|recipe| recipe.image.member) {
+                if other != name && other != default {
+                    assert_eq!(member(other, usb, revision), None, "{other}");
+                }
+            }
+            for hardware in [
+                "usb:8087:0a2b:0001",
+                "usb:8087:07dc:0001",
+                "usb:8087:0a2a:1",
+            ] {
+                assert_eq!(member(name, hardware, revision), None, "{hardware}");
+            }
+        }
+        for revision in [
+            "37:07:10:fw-01-10-02-27-0d",
+            "37:08:10:fw-01-10-02-27",
+            "37:08:10:fw-01-10-02-27-0d-00",
+            "37:08:10:fw-01-10-02-27-xd",
+            "37:08:10",
+        ] {
+            assert_eq!(member("intel/ibt-hw-37.8.bseq", usb, revision), None);
+        }
+    }
+
+    /// The Intel Bluetooth requests testers' boots logged with no pinned
+    /// source, word for word: italiano's Wireless-AC 9560 (0.6.5 test 4,
+    /// 2026-12-06), cranberry314's Meteor Lake AX211 and a Core Ultra 9
+    /// 285H's Arrow Lake radio (2026-12-05), lecionder's AX201 (2026-11-30)
+    /// and someone12345656657's AX201-class TLV controller, which asked for
+    /// a name WHENCE links (2026-12-02). Each is answered, at its file's
+    /// pinned revision, a linked name by its file. The boot loader's fields
+    /// name the legacy file: a revision of the loader naming another, a
+    /// variant btintel names otherwise, or a field that is no hex byte is
+    /// answered by none.
+    #[test]
+    fn intel_bluetooth_requests_testers_logged_are_answered() {
+        let rsa = "37:11:10:01:dev-0002:otp-10-13-00:key-00-01:locks-01-01-00:min-01-0a-0e:loader-2a-34-0f-00:unlock-00";
+        let ax201 = "37:13:00:04:dev-0002:otp-11-11-00:key-00-01:locks-01-01-00:min-01-0a-0e:loader-00-1e-12-00:unlock-00";
+        let meteor =
+            "tlv-v1:sha256:225d3fc768595367dc55ac5ed88fb66c87eaf71845f7952ad7f6aefae1ff5709";
+        let arrow =
+            "tlv-v1:sha256:fe9a0f686bf660164d25edaef41ee47a746a38190f3415ef58e01b5b51687b99";
+        let linked =
+            "tlv-v1:sha256:4cb24209ab1847ed8274cb04f228415479a2701183bd4889e85bb0ed1cf4425a";
+        let request = |name: &str, driver: &str, hardware: &str, revision: &str, minimum: usize| {
+            serde_json::json!({"name":name,"target":{"driver":driver,"hardware":hardware,
+                "revision":revision,"board":null},"minimum_bytes":minimum})
+        };
+        let rsa_driver = "intel-bluetooth-usb-rsa";
+        let tlv_driver = "intel-bluetooth-usb-tlv";
+        let value = serde_json::json!({"schema":1,"complete":true,"requirements":[
+            request("intel/ibt-17-16-1.sfi", rsa_driver, "usb:8087:0aaa:0002", rsa, 645),
+            request("intel/ibt-17-16-1.ddc", rsa_driver, "usb:8087:0aaa:0002", rsa, 3),
+            request("intel/ibt-0180-0041.sfi", tlv_driver, "usb:8087:0033:0000", meteor, 965),
+            request("intel/ibt-0180-0041.ddc", tlv_driver, "usb:8087:0033:0000", meteor, 3),
+            request("intel/ibt-0093-0291.sfi", tlv_driver, "usb:8087:0037:0000", arrow, 965),
+            request("intel/ibt-0093-0291.ddc", tlv_driver, "usb:8087:0037:0000", arrow, 3),
+            request("intel/ibt-19-0-4.sfi", rsa_driver, "usb:8087:0026:0002", ax201, 645),
+            request("intel/ibt-19-0-4.ddc", rsa_driver, "usb:8087:0026:0002", ax201, 3),
+            request("intel/ibt-1040-4150.sfi", tlv_driver, "usb:8087:0026:0002", linked, 965),
+            request("intel/ibt-1040-4150.ddc", tlv_driver, "usb:8087:0026:0002", linked, 3),
+        ]});
+        let observed = Inventory::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let plan = Plan::select(&observed).unwrap();
+        let chosen: Vec<_> = plan
+            .selections()
+            .iter()
+            .map(|s| {
+                (
+                    s.recipe.image.member,
+                    s.recipe.image.length,
+                    s.recipe.image.revision,
+                )
+            })
+            .collect();
+        assert_eq!(
+            chosen,
+            [
+                ("intel/ibt-17-16-1.sfi", 653852, INTEL_RSA_REVISION),
+                ("intel/ibt-17-16-1.ddc", 14, INTEL_RSA_REVISION),
+                ("intel/ibt-0180-0041.sfi", 826428, WIFI_FIRMWARE_REVISION),
+                ("intel/ibt-0180-0041.ddc", 9, WIFI_FIRMWARE_REVISION),
+                ("intel/ibt-0093-0291.sfi", 985652, WIFI_FIRMWARE_REVISION),
+                ("intel/ibt-0093-0291.ddc", 4, WIFI_FIRMWARE_REVISION),
+                ("intel/ibt-19-0-4.sfi", 801412, WIFI_FIRMWARE_REVISION),
+                ("intel/ibt-19-0-4.ddc", 9, WIFI_FIRMWARE_REVISION),
+                ("intel/ibt-1040-0041.sfi", 721052, WIFI_FIRMWARE_REVISION),
+                ("intel/ibt-1040-0041.ddc", 9, WIFI_FIRMWARE_REVISION),
+            ]
+        );
+        // Another AX201 loader name WHENCE links: the same file.
+        let mut other = value.clone();
+        other["requirements"][6]["name"] = serde_json::json!("intel/ibt-19-32-4.sfi");
+        other["requirements"][6]["target"]["revision"] =
+            serde_json::json!(ax201.replacen("37:13:00:04", "37:13:20:04", 1));
+        let other = Inventory::parse(&serde_json::to_vec(&other).unwrap()).unwrap();
+        let plan = Plan::select(&other).unwrap();
+        assert_eq!(
+            plan.selections()[6].recipe.image.member,
+            "intel/ibt-19-0-4.sfi"
+        );
+        for revision in [
+            rsa.replacen("37:11:10:01", "37:11:10:02", 1),
+            rsa.replacen("37:11:10:01", "37:11:00:01", 1),
+            rsa.replacen("37:11:10:01", "37:0b:10:01", 1),
+            rsa.replacen("37:11:10:01", "37:11:1g:01", 1),
+            rsa.replacen("37:11:10:01", "38:11:10:01", 1),
+        ] {
+            let mut changed = value.clone();
+            changed["requirements"][0]["target"]["revision"] = serde_json::json!(revision);
+            let changed = Inventory::parse(&serde_json::to_vec(&changed).unwrap()).unwrap();
+            assert!(Plan::select(&changed).is_err(), "{revision}");
+        }
+    }
+
+    /// The Intel Bluetooth names 0.6.6 and 0.6.7 boots logged as missing
+    /// (2026-12-17), word for word with their targets: tyas0677's i5-12500
+    /// desktop (ibt-1040-1050), twelar's MSI GF63 12VE and florentinity_'s
+    /// Lenovo V15 G5 (ibt-0040-4150), all TLV controllers at 8087:0026.
+    /// Each is a name WHENCE links, answered by the file it links to; the
+    /// 1050 sibling of 0040 is too.
+    #[test]
+    fn intel_bluetooth_linked_cnvr_names_are_answered_by_their_files() {
+        let request = |name: &str, digest: &str| {
+            serde_json::json!({"name":name,"target":{"driver":"intel-bluetooth-usb-tlv",
+                "hardware":"usb:8087:0026:0002","revision":format!("tlv-v1:sha256:{digest}"),
+                "board":null},"minimum_bytes":if name.ends_with(".ddc") { 3 } else { 965 }})
+        };
+        let tyas = "054f237ba093f18490c07fb51e1e5d831ef8f5ba9d4f2a52bf4e7201bd7efac0";
+        let twelar = "1ea7b9c6c073375a25e57da09b919e0e1a4371bb9b234869fdd72e99dc3564b0";
+        let florentinity = "40d3f4985b497091bb1f730a84becd0e9bbe4ed779964fef3add6ee468542baa";
+        let value = serde_json::json!({"schema":1,"complete":true,"requirements":[
+            request("intel/ibt-1040-1050.sfi", tyas),
+            request("intel/ibt-1040-1050.ddc", tyas),
+            request("intel/ibt-0040-4150.sfi", twelar),
+            request("intel/ibt-0040-4150.ddc", twelar),
+            request("intel/ibt-0040-4150.sfi", florentinity),
+            request("intel/ibt-0040-1050.ddc", florentinity),
+        ]});
+        let observed = Inventory::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let plan = Plan::select(&observed).unwrap();
+        let chosen: Vec<_> = plan
+            .selections()
+            .iter()
+            .map(|s| (s.recipe.image.member, s.recipe.image.length))
+            .collect();
+        assert_eq!(
+            chosen,
+            [
+                ("intel/ibt-1040-0041.sfi", 721052),
+                ("intel/ibt-1040-0041.ddc", 9),
+                ("intel/ibt-0040-0041.sfi", 721052),
+                ("intel/ibt-0040-0041.ddc", 9),
+                ("intel/ibt-0040-0041.sfi", 721052),
+                ("intel/ibt-0040-0041.ddc", 9),
+            ]
+        );
+        // A CNVr stepping WHENCE has no link for stays unanswered.
+        let mut other = value.clone();
+        other["requirements"][0]["name"] = serde_json::json!("intel/ibt-1040-9999.sfi");
+        let other = Inventory::parse(&serde_json::to_vec(&other).unwrap()).unwrap();
+        assert!(Plan::select(&other).is_err());
     }
 
     #[cfg(feature = "std")]

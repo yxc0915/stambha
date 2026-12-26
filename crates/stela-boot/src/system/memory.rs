@@ -32,8 +32,9 @@ pub(super) struct EngineMemory {
     /// The heap bytes for compiled code beside the window
     /// (`host_memory::Sizes::kept`).
     pub kept_code: u64,
-    /// The integrated GPU's share of `heap` (`host_memory::Sizes::gpu`) when
-    /// it bounds Linux's pages, the most they hold at once; zero otherwise,
+    /// The integrated GPU's bound on Linux's pages in `heap`
+    /// (`host_memory::page_bound`: its share and the heap's slack past the
+    /// heap's floor), the most they hold at once; zero otherwise,
     /// as for a display's pages beside a discrete GPU, which only grow the
     /// heap.
     pub gpu: u64,
@@ -43,6 +44,13 @@ pub(super) struct EngineMemory {
     pub pages: u64,
     /// The plan holds Linux to `pages` (`host_memory::held_bound`).
     pub pages_held: bool,
+    /// The bytes of Linux's page arenas kept as arenas once made
+    /// (`host_memory::arena_keep`).
+    pub arena_keep: u64,
+    /// The host's free RAM the plan split (`HOST MEMORY free=`), which
+    /// says whether the PC is on the low-memory profile
+    /// (`host_memory::low_memory`).
+    pub free: u64,
     pub native_resources: NativeResources,
     pub native_task_allocations: crate::native_smp::resources::TaskAllocations,
     pub stack: Region,
@@ -227,15 +235,27 @@ pub(super) fn reserve(
         },
     ));
     output::arguments(format_args!("HOST MEMORY gpu: {}\n", plan.describe(&sizes)));
-    if gpu.limits_pages() && sizes.gpu < stela_boot_core::host_memory::GPU_FLOOR {
+    output::arguments(format_args!(
+        "HOST MEMORY PROFILE {}\n",
+        stela_boot_core::host_memory::describe_profile(free, &sizes, plan)
+    ));
+    let arena_keep = stela_boot_core::host_memory::arena_keep(free, &sizes, gpu);
+    output::arguments(format_args!(
+        "HOST MEMORY ARENAS {}\n",
+        stela_boot_core::host_memory::describe_arena_keep(free, &sizes, gpu)
+    ));
+    // The carve-out past what the bounds were measured beside counts too.
+    let room = stela_boot_core::host_memory::gpu_room(&sizes, plan);
+    if gpu.limits_pages() && room < stela_boot_core::host_memory::GPU_FLOOR {
         output::arguments(format_args!(
-            "HOST MEMORY the integrated GPU gets {}M of this PC's RAM, under the {}M a macOS \
-             desktop needs beside the guest's floor: its allocations past it fail as a full \
-             GPU's do\n",
-            sizes.gpu >> 20,
+            "HOST MEMORY the integrated GPU gets {}M of this PC's RAM ({}M with its carve-out \
+             past 512M), under the {}M a macOS desktop needs beside the guest's floor: its \
+             allocations past it fail as a full GPU's do\n",
+            pages >> 20,
+            room >> 20,
             stela_boot_core::host_memory::GPU_FLOOR >> 20,
         ));
-        let tenths = sizes.gpu / 100_000_000;
+        let tenths = room / 100_000_000;
         crate::status::warning(&format!(
             "this PC's RAM leaves the graphics built into its processor {}.{} GB; some windows \
              may not draw",
@@ -302,18 +322,26 @@ pub(super) fn reserve(
     };
     let code = allocate_large(sizes.code.bytes)?;
     let pool = allocate(sizes.pool)?;
-    // The handoff, then the loader's unstored lines (`Handoff::loader_lines`).
-    let handoff_page =
-        allocate((size_of::<Handoff>() + stela_boot_core::loader_lines::BYTES) as u64)?;
+    // The handoff, then the loader's unstored lines (`Handoff::loader_lines`)
+    // and the previous boot's (`Handoff::previous_boot`).
+    let handoff_page = allocate(
+        (size_of::<Handoff>()
+            + stela_boot_core::loader_lines::BYTES
+            + stela_boot_core::running_record::TAIL_BYTES) as u64,
+    )?;
     let trampoline = low_page(MemoryType::LOADER_CODE)?;
     let loader_tables = crate::paging::loader::Builder::new()?;
     let root = loader_tables.root();
     Ok(EngineMemory {
         heap,
         kept_code: sizes.kept,
-        gpu: if gpu.limits_pages() { sizes.gpu } else { 0 },
+        // The integrated GPU's bound: its share and the heap's slack, one
+        // pool (`host_memory::page_bound`).
+        gpu: if gpu.limits_pages() { pages } else { 0 },
         pages,
         pages_held: held.is_some(),
+        arena_keep,
+        free,
         native_resources,
         native_task_allocations,
         stack,

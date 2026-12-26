@@ -231,6 +231,31 @@ struct SparseHeap {
     memory_types: u32,
 }
 
+/// The guest RAM the device imported and still has, taken by a buffer or heap
+/// or not: pages of the guest's own.
+#[derive(Debug, Default)]
+pub(super) struct Imported {
+    memories: BTreeMap<u64, u64>,
+    bytes: u64,
+}
+
+impl Imported {
+    pub(super) fn insert(&mut self, memory: Memory, bytes: u64) {
+        self.remove(memory);
+        self.memories.insert(memory.0, bytes);
+        self.bytes += bytes;
+    }
+
+    /// Forgets `memory`, now destroyed, if it was imported.
+    pub(super) fn remove(&mut self, memory: Memory) {
+        self.bytes -= self.memories.remove(&memory.0).unwrap_or(0);
+    }
+
+    pub(super) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
 /// Imported guest memory no buffer or heap has taken yet.
 #[derive(Clone, Copy, Debug)]
 struct ImportObject {
@@ -265,6 +290,9 @@ pub(super) struct Resources {
     /// Linear textures' planes whose rows the GPU cannot address in place,
     /// by texture: their aligned copies ([`aligned_copies`]).
     aligned_copies: BTreeMap<u32, Vec<aligned_copies::AlignedCopy>>,
+    /// The notes taken of video frames whose chroma read unwritten as a
+    /// command buffer named them ([`aligned_copies`]).
+    unwritten_frames: u32,
     /// Destroyed private textures kept for reuse, oldest first, and their
     /// bytes.
     recycled: VecDeque<Recycled>,
@@ -350,6 +378,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             None => self.backend.import_memory(ranges, token)?,
         };
         self.allocated += bytes;
+        self.imported.insert(memory, bytes);
         if let Some(key) = self.backend.kept_bound(memory) {
             self.book.retaken(key);
         }
@@ -2338,7 +2367,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     self.release_sparse(image)?;
                     self.defer(Object::Image(image));
                 }
-                if let Some(image) = texture.second_plane {
+                // A one-plane extended-range surface's second view is of its
+                // one image.
+                if let Some(image) = texture.second_plane
+                    && texture.image != Some(image)
+                {
                     self.defer(Object::Image(image));
                 }
                 if let Some(copy) = texture.cpu_copy {

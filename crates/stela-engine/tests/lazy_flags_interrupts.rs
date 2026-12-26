@@ -15,7 +15,7 @@ use stela_compiler::{
 use stela_engine::machine::{DeviceError, Devices, Host, Lines, Machine, Stop,
     exception::Pstate, system::Register};
 
-#[path = "support/store_host.rs"]
+#[path = "support/reims_store_host.rs"]
 #[allow(dead_code, reason = "this test uses only the interrupt-side host fixture")]
 mod store_host;
 use store_host::{Mapping, NativeHost, machine_with_devices};

@@ -62,7 +62,7 @@ fn print_stack() {
 /// `stack`'s page reads from `stack` on.
 pub(crate) unsafe fn print_stack_at(stack: *const u64) {
     const SHOWN: usize = 32;
-    let _ = write!(Serial, "STELA STACK");
+    let _ = write!(Serial, "STAMBHA STACK");
     // SAFETY: the caller's.
     for offset in unsafe { image_offsets(stack) }.take(SHOWN) {
         let _ = write!(Serial, " {offset:#x}");
@@ -150,6 +150,42 @@ unsafe fn image_offsets(stack: *const u64) -> impl Iterator<Item = u64> {
         .filter(move |&offset| offset < bytes)
 }
 
+/// The image offsets among the words of a stack from `start` to `end`, at
+/// most `most` of them, innermost first ([`image_offsets_between`]).
+pub(crate) struct Offsets(alloc::vec::Vec<u64>);
+
+impl core::fmt::Display for Offsets {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0.is_empty() {
+            return f.write_str("none");
+        }
+        for (index, offset) in self.0.iter().enumerate() {
+            write!(f, "{}{offset:#x}", if index == 0 { "" } else { " " })?;
+        }
+        Ok(())
+    }
+}
+
+/// The words of `start..end` that lie in this image, as offsets from its
+/// base, at most `most`, read no further than 64 KiB.
+///
+/// # Safety
+/// `start..end` is readable and 8-byte words from `start` on.
+pub(crate) unsafe fn image_offsets_between(start: usize, end: usize, most: usize) -> Offsets {
+    let (base, bytes) = image_extent();
+    let end = end.min(start.saturating_add(64 * 1024));
+    let words = end.saturating_sub(start) / 8;
+    let stack = start as *const u64;
+    Offsets(
+        (0..words)
+            // SAFETY: the caller's.
+            .map(|word| unsafe { stack.add(word).read() }.wrapping_sub(base))
+            .filter(|&offset| offset < bytes)
+            .take(most)
+            .collect(),
+    )
+}
+
 /// The first image offsets on a stack ([`print_stack_at`]'s), for a failure
 /// message: the screen and the boot log keep the message, not the port's
 /// detail.
@@ -187,8 +223,22 @@ impl core::fmt::Display for Callers {
 }
 
 /// The heap's first failed allocation and the heap it found, as a failure
-/// message names it.
-struct Failed(Option<stela_boot_core::heap::Failure>);
+/// message names it, and the last one where that is another: the first may
+/// be one its caller did without, as Linux's page arenas do.
+struct Failed(
+    Option<stela_boot_core::heap::Failure>,
+    Option<stela_boot_core::heap::Refused>,
+);
+
+/// The boot's first allocation that found no memory, for a stop that may
+/// have followed from it: C code that does not look for a null pointer
+/// faults on it. Nothing where every allocation was met.
+pub(crate) fn allocation_failure() -> impl core::fmt::Display {
+    Failed(
+        crate::ALLOCATOR.first_failure(),
+        crate::ALLOCATOR.last_failure(),
+    )
+}
 
 impl core::fmt::Display for Failed {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -196,6 +246,11 @@ impl core::fmt::Display for Failed {
             return Ok(());
         };
         write!(f, "{failure}")?;
+        if let Some(last) = self.1
+            && (last.bytes, last.align) != (failure.bytes, failure.align)
+        {
+            write!(f, "{last}")?;
+        }
         // Linux's pages are held apart from the heap's own needs, to an
         // integrated GPU's share or to the plan's bound beside a discrete
         // GPU: what Linux held says whether the GPU's work was near its own
@@ -233,13 +288,13 @@ pub(crate) fn panic(info: &PanicInfo<'_>) -> ! {
             Some(at) => {
                 let _ = writeln!(
                     Serial,
-                    "\nSTELA PANIC at {}:{}: {message}",
+                    "\nSTAMBHA PANIC at {}:{}: {message}",
                     at.file(),
                     at.line()
                 );
             }
             None => {
-                let _ = writeln!(Serial, "\nSTELA PANIC: {message}");
+                let _ = writeln!(Serial, "\nSTAMBHA PANIC: {message}");
             }
         }
         print_stack();
@@ -249,7 +304,7 @@ pub(crate) fn panic(info: &PanicInfo<'_>) -> ! {
         // and takes the output's locks: where the panic was inside them it
         // panics again or never returns, so the port gets its stop line
         // first and its report stands.
-        let _ = writeln!(Serial, "STELA STOPPED code=0x11; power off to continue");
+        let _ = writeln!(Serial, "STAMBHA STOPPED code=0x11; power off to continue");
         SHOWING.store(true, Ordering::Release);
         let stack: *const u64;
         // SAFETY: reads the stack pointer.
@@ -258,7 +313,7 @@ pub(crate) fn panic(info: &PanicInfo<'_>) -> ! {
         let callers = unsafe { Callers::at(stack) };
         // The port had the heap's whole report; the screen and the log
         // name the allocation that found no memory.
-        let failed = Failed(crate::ALLOCATOR.first_failure());
+        let failed = allocation_failure();
         match info.location() {
             Some(at) => super::fatal(format_args!(
                 "Stambha failed at {}:{}: {message}{failed} stack={callers}",

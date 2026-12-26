@@ -340,7 +340,8 @@ fn inputs(options: &[u8], mut volume: FileSystem) -> Result<Inputs> {
         || system.hosted_reims_base.is_some()
         || system.input
         || system.install.is_some()
-        || system.guest_network;
+        || system.guest_network
+        || system.iphone_tethering;
     let storage = if host_devices {
         crate::status::begin("Finding the PCI devices Stambha drives itself");
         let found = storage::discover()?;
@@ -424,7 +425,7 @@ fn inputs(options: &[u8], mut volume: FileSystem) -> Result<Inputs> {
     #[cfg(feature = "nvk")]
     if files.len() < MAX_FILES
         && !system.core_trial
-        && let Some(store) = crate::engine::pipelines::read()
+        && let Some(store) = crate::engine::pipelines::read(system.store_esp)
     {
         files.push((String::from(crate::engine::pipelines::FILE), store));
     }
@@ -726,12 +727,14 @@ pub(crate) fn boot(
 /// the boot. Rewriting its pack needs the storage drivers. With
 /// `background` (`--pack-preload`, on unless `off`) a pack read on demand
 /// also gets the memory its budget leaves, to be read into once macOS runs.
+/// With `store_esp` (`--store-esp`) the volume may be an EFI system partition.
 fn translation_store(
     mut files: BundleFiles,
     mut storage: Option<stela_drivers::Handoff>,
     cores: usize,
     pending: u64,
     background: bool,
+    store_esp: bool,
 ) -> (BundleFiles, Option<stela_drivers::Handoff>) {
     use crate::engine::translations::PackRead;
     crate::status::begin("Opening the translation cache");
@@ -740,7 +743,7 @@ fn translation_store(
     let free = free_ram().map_or(0, |free| free.saturating_sub(pending));
     let budget =
         stela_boot_core::host_memory::pack_budget(free, cores, cores, crate::storage::gpu_plan());
-    let Some(store) = crate::engine::translations::read(budget, background) else {
+    let Some(store) = crate::engine::translations::read(budget, background, store_esp) else {
         crate::status::done("none on this USB");
         return (files, storage);
     };
@@ -905,7 +908,14 @@ fn load(
         ));
         (bundle, storage)
     } else {
-        translation_store(bundle, storage, cores, image_bytes, system.pack_preload())
+        translation_store(
+            bundle,
+            storage,
+            cores,
+            image_bytes,
+            system.pack_preload(),
+            system.store_esp,
+        )
     };
     crate::status::begin("Setting up Stambha's memory");
     let hosted_reims_region = if system.hosted_reims_base.is_some() {
@@ -920,7 +930,7 @@ fn load(
     } else {
         Region::default()
     };
-    let image = memory::prepare_image(&snapshot, hosted_reims_region)?;
+    let mut image = memory::prepare_image(&snapshot, hosted_reims_region)?;
     let mut memory = memory::reserve(cores, &image.ram, system.code_window)?;
     if let stela_boot_core::host_core::Plan::Reserve { executors } = host_core {
         let reserved = memory.native_resources.cores as usize;
@@ -955,7 +965,30 @@ fn load(
 
     let remapping = crate::native_dma::firmware_units()?;
     let amd_tables = crate::native_dma::reserve_amd_tables(&remapping);
-    let low_dma = crate::native_memory::reserve_low_dma();
+    let low_dma = crate::native_memory::reserve_low_dma(crate::storage::mt792x_present());
+    // A driver reaches both of these through the physmap, which is built from
+    // the firmware's RAM ranges as they stood before either reservation: a
+    // region taken after that map is in none of them, so the physmap leaves
+    // its pages unmapped and the check that proves them write-back refuses
+    // the pool (`HOST LOW DMA memory unavailable: OutsideReservation`) --
+    // and then every 32-bit DMA request the heap cannot meet below 4 GiB
+    // fails, which is how the MediaTek's rings died. Take each region into
+    // the map, so its pages are reachable and their policy provable.
+    for (what, region) in [("AMD-Vi tables", amd_tables), ("LOW DMA", low_dma)] {
+        if region.bytes == 0 {
+            continue;
+        }
+        let start = region.physical as usize;
+        let end = start.saturating_add(region.bytes as usize);
+        let added = stela_boot_core::ram::cover(&mut image.ram, start, end);
+        output::arguments(format_args!(
+            "HOST {what} physmap {} {start:#x}..{end:#x}\n",
+            match added {
+                true => "took",
+                false => "already held",
+            }
+        ));
+    }
 
     let mut native_mmio = crate::native_mmio::Prepared::capture().map_err(|error| {
         output::arguments(format_args!("NATIVE MMIO unavailable capture={error}\n"));
@@ -984,6 +1017,8 @@ fn load(
         gpu,
         pages,
         pages_held,
+        arena_keep,
+        free,
         native_resources,
         native_task_allocations,
         stack,
@@ -1208,7 +1243,7 @@ fn load(
         crate::stop_record::refuse_after_exit();
         output::arguments(format_args!(
             "FIRMWARE VARIABLE SERVICE not called after the exit in this boot: the firmware's \
-             map at its exit lists runtime regions Stela's tables do not map, named above\n"
+             map at its exit lists runtime regions Stambha's tables do not map, named above\n"
         ));
     }
     // The lines since the firmware's log closed, which no log stored, for
@@ -1226,6 +1261,24 @@ fn load(
         Region {
             physical,
             bytes: output::unkept_lines(into) as u64,
+        }
+    };
+    // What the fallbacks a later step takes read of the boot before.
+    let previous_boot = {
+        let physical = handoff_page.physical
+            + (size_of::<Handoff>() + stela_boot_core::loader_lines::BYTES) as u64;
+        // SAFETY: the handoff allocation's tail past the lines above, sized
+        // for these and used by nothing else; the firmware's identity map is
+        // loaded.
+        let into = unsafe {
+            core::slice::from_raw_parts_mut(
+                physical as *mut u8,
+                stela_boot_core::running_record::TAIL_BYTES,
+            )
+        };
+        Region {
+            physical,
+            bytes: crate::stop_record::previous_boot_into(into) as u64,
         }
     };
     // SAFETY: fresh LOADER_DATA pages sized for the handoff.
@@ -1250,6 +1303,7 @@ fn load(
             history,
             history_bytes,
             loader_lines,
+            previous_boot,
             host,
             host_bytes,
             log_partition: log.map(|guid| guid.0),
@@ -1290,6 +1344,11 @@ fn load(
             gpu_share: gpu,
             gpu_pages: pages,
             gpu_pages_held: pages_held,
+            gpu_arena_keep: arena_keep,
+            host_ram: stela_boot_core::display_choice::Ram {
+                free,
+                installed: crate::host_firmware::installed_ram(),
+            },
             gpu_census: storage::gpu_census(),
             device_skips,
             device_needs,
@@ -1297,6 +1356,8 @@ fn load(
             runtime_regions: runtime.regions,
             serial_present: crate::serial::present(),
             intel_guc_earlier: crate::log_file::earlier_guc(),
+            wifi_native_earlier: crate::log_file::earlier_wifi_native(),
+            pm_timer_port: crate::firmware::pm_timer_port().unwrap_or(0),
             hosted_reims_region,
         });
     }

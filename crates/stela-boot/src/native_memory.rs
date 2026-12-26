@@ -30,7 +30,10 @@ pub(crate) unsafe fn initialize_amd_tables(
     let bytes = usize::try_from(region.bytes).map_err(|_| MemoryError::InvalidSize)?;
     let cpu = crate::layout::physical(region.physical);
     // SAFETY: the caller retains this reservation and all shared mappings.
-    unsafe { qualify_reserved_writeback(cpu, region.physical, bytes) }?;
+    if let Err(error) = unsafe { qualify_reserved_writeback(cpu, region.physical, bytes) } {
+        cache::explain(cpu, region.physical, bytes, SOURCE.table_offset());
+        return Err(error);
+    }
     // SAFETY: unused firmware-owned RAM; the AMD table heap is its only owner.
     unsafe {
         AMD_TABLE_HEAP.initialize(cpu as *mut u8, bytes);
@@ -62,12 +65,37 @@ static LOW_DMA_END: AtomicU64 = AtomicU64::new(0);
 /// passthrough domain.
 const LOW_DMA_PAGES: [usize; 3] = [4096, 2048, 1024];
 
+/// Larger low DMA pool requested only when the PCI census sees a MediaTek
+/// chip the driver takes (`crate::storage::mt792x_present`), an MT7921 or
+/// MT7922 as an MT7925:
+/// an MT7925 installs 256 WM TX, 128 FWDL TX, 512 event RX and 1536 data RX
+/// buffers as individual 4 KiB page-aligned allocations (~20 MiB in the heap
+/// before in-flight TX buffers and bring-up retries, exceeding 16 MiB), and
+/// an MT7922 the same but for 8 event RX and 512 more on its WA event ring
+/// (Linux's `MT7921_RX_MCU_RING_SIZE` and `MT7921_RX_MCU_WA_RING_SIZE`),
+/// 2056 RX buffers to the MT7925's 2048. Steps down on tighter firmware maps.
+const MT792X_LOW_DMA_PAGES: [usize; 5] = [16384, 8192, 4096, 2048, 1024];
+
 /// Reserve the low DMA pool from the firmware, below 4 GiB, before boot
-/// services end. Without room the pool is absent and a 32-bit request the
-/// heap cannot meet fails as before.
-pub(crate) fn reserve_low_dma() -> crate::handoff::Region {
+/// services end. When `mt792x` is true, requests up to 64 MiB first and
+/// steps down; otherwise keeps the default 16 MiB ceiling. Without room the
+/// pool is absent and a 32-bit request the heap cannot meet fails as before.
+pub(crate) fn reserve_low_dma(mt792x: bool) -> crate::handoff::Region {
     use uefi::boot::{self, AllocateType, MemoryType};
-    for pages in LOW_DMA_PAGES {
+    // A boot that found no PCI devices still holds the storage pool's
+    // pages from the start: this pool takes that room instead.
+    if let Some(pages) = crate::storage::release_early_dma() {
+        crate::output::arguments(format_args!(
+            "PCI DMA early hold of {} KiB given back unused\n",
+            pages * PAGE / 1024
+        ));
+    }
+    let sizes: &[usize] = if mt792x {
+        &MT792X_LOW_DMA_PAGES
+    } else {
+        &LOW_DMA_PAGES
+    };
+    for &pages in sizes {
         if let Ok(allocation) = boot::allocate_pages(
             AllocateType::MaxAddress(u32::MAX.into()),
             MemoryType::LOADER_DATA,
@@ -109,7 +137,10 @@ pub(crate) unsafe fn initialize_low_dma(region: crate::handoff::Region) -> Resul
         .ok_or(MemoryError::InvalidSize)?;
     let cpu = crate::layout::physical(region.physical);
     // SAFETY: the caller retains this reservation and all shared mappings.
-    unsafe { qualify_reserved_writeback(cpu, region.physical, bytes) }?;
+    if let Err(error) = unsafe { qualify_reserved_writeback(cpu, region.physical, bytes) } {
+        cache::explain(cpu, region.physical, bytes, SOURCE.table_offset());
+        return Err(error);
+    }
     // SAFETY: unused firmware-owned RAM; the low DMA heap is its only owner.
     unsafe {
         LOW_DMA_HEAP.initialize(cpu as *mut u8, bytes);
@@ -191,18 +222,65 @@ static GPU_PAGES_HELD: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 /// The heap region's bytes, the share's among them.
 static HEAP_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Records the integrated GPU's share of the heap the loader planned, the
-/// bound on Linux's pages and whether the plan holds Linux to it, and the
-/// heap region's bytes. The Metal device of an integrated GPU budgets its
+/// Records the integrated GPU's bound on Linux's pages in the heap the
+/// loader planned (its share and the heap's slack), the bound on Linux's
+/// pages and whether the plan holds Linux to it, and the heap region's
+/// bytes; with a bound, Linux's pages leave the heap its spike room
+/// (`NativeMemory::keep_room`). The Metal device of an integrated GPU budgets its
 /// allocations by what Linux holds of that bound ([`share_state`]); a
 /// discrete GPU's never is (`share::budget`).
 pub(crate) fn set_gpu_share(share: u64, pages: u64, held: bool, heap: u64) {
     GPU_SHARE.store(share, core::sync::atomic::Ordering::Relaxed);
+    // An integrated GPU's bound and the heap are one pool: its pages take a
+    // new arena only while the heap keeps the spike room beside them.
+    SOURCE.keep_room(match share {
+        0 => 0,
+        _ => stela_boot_core::host_memory::SPIKE_RESERVE as usize,
+    });
     GPU_PAGES.store(pages, core::sync::atomic::Ordering::Relaxed);
     GPU_PAGES_HELD.store(held, core::sync::atomic::Ordering::Relaxed);
     HEAP_BYTES.store(heap, core::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "nvk")]
-    stela_drivers::gpu::metal::device::share::set_probe(share_state);
+    {
+        stela_drivers::gpu::metal::device::share::set_probe(share_state);
+        stela_drivers::gpu::metal::device::share::set_spill_probe(spill_room);
+    }
+}
+
+/// What a discrete GPU that draws may still take of the heap past its VRAM:
+/// the free runs of Linux's page arenas, and the heap's room past what it
+/// keeps for the engine's own spikes, an eighth of a heap too small for the
+/// whole reserve.
+#[cfg(feature = "nvk")]
+fn spill_room() -> u64 {
+    let runs = SOURCE.run_usage();
+    let idle = runs.arena_bytes.saturating_sub(runs.used) as u64;
+    let keep = stela_boot_core::host_memory::SPIKE_RESERVE
+        .min(HEAP_BYTES.load(core::sync::atomic::Ordering::Relaxed) / 8);
+    idle.saturating_add((crate::ALLOCATOR.room() as u64).saturating_sub(keep))
+}
+
+/// Keeps `bytes` of Linux's page arenas as arenas once made
+/// (`host_memory::arena_keep`), which the boot log's `HOST MEMORY ARENAS`
+/// line names.
+pub(crate) fn retain_arenas(bytes: u64) {
+    SOURCE.retain_arenas(bytes as usize);
+}
+
+/// Has the Metal device work as on a PC short of memory where the plan of
+/// `free` bytes of RAM took the low-memory profile
+/// (`host_memory::low_memory`), before it opens.
+pub(crate) fn set_low_memory(free: u64) {
+    if !stela_boot_core::host_memory::low_memory(free) {
+        return;
+    }
+    #[cfg(feature = "nvk")]
+    stela_drivers::gpu::metal::device::share::set_low_memory(true);
+    crate::output::arguments(format_args!(
+        "GPU MEMORY low-memory profile: an Intel GPU's descriptor heap is an eighth of a larger \
+         PC's; an integrated GPU's resources past 4M have memory of their own and the others \
+         share 16M blocks, and its share is counted by what the driver really holds\n"
+    ));
 }
 
 /// The bytes of the integrated GPU's share of RAM the loader planned, zero
@@ -231,10 +309,23 @@ fn share_state() -> Option<stela_drivers::gpu::metal::device::share::ShareState>
     if limit == 0 {
         return None;
     }
-    let state = stela_drivers::gpu::metal::device::share::ShareState {
-        held: held as u64 * PAGE as u64,
-        limit,
+    let held = held as u64 * PAGE as u64;
+    // With a bound that takes the heap's slack (`host_memory::page_bound`),
+    // the device sees only what Linux can still have: the free runs of its
+    // arenas and the heap's room past the spike room it keeps for the
+    // engine (`NativeMemory::keep_room`), so the Metal device refuses an
+    // allocation before Linux's page allocator does.
+    let limit = match GPU_SHARE.load(Ordering::Relaxed) {
+        0 => limit,
+        _ => {
+            let runs = SOURCE.run_usage();
+            let idle = runs.arena_bytes.saturating_sub(runs.used) as u64;
+            let room = (crate::ALLOCATOR.room() as u64)
+                .saturating_sub(stela_boot_core::host_memory::SPIKE_RESERVE);
+            limit.min(held.saturating_add(idle).saturating_add(room))
+        }
     };
+    let state = stela_drivers::gpu::metal::device::share::ShareState { held, limit };
     if GPU_SHARE.load(Ordering::Relaxed) == 0 && !SAID.swap(true, Ordering::Relaxed) {
         crate::output::arguments(format_args!(
             "GPU MEMORY an integrated GPU draws without a share of its own, as the plan gave the \

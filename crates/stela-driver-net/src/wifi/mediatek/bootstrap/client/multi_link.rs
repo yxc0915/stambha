@@ -317,7 +317,7 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
                 .map_err(Error::Transport)?;
             roc.transport_facts.push(fact);
         }
-        let token = roc.roc_token.checked_add(1).ok_or(Error::NeedsDrain)?;
+        let token = crate::wifi::mediatek::bootstrap::client::radio::next_roc_token(*roc.roc_token);
         let request = p.mlo_roc(link.profile, token, 5).map_err(Error::Codec)?;
         let abort = p.abort_roc(token).map_err(Error::Codec)?;
         // MT7925_ROC_REQ_MLSR_AG or MT7925_ROC_REQ_MLSR_AA, granted to the
@@ -448,7 +448,9 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
                     == (frame.radio.band, frame.radio.channel)
             })
             .ok_or(Error::WrongProfile)?;
-        Self::observe_link_beacon(s, frame)?;
+        if let Some(ignored) = Self::observe_link_beacon(s, frame)? {
+            events.push(Event::Unsupported(ignored));
+        }
         if !core::mem::replace(&mut s.links[index].reported[0], true) {
             events.push(Event::Unsupported("MLO link beacon channel switches"));
         }

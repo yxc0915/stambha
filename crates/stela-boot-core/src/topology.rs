@@ -925,7 +925,13 @@ fn bootstrap_index(processors: &[Processor]) -> Result<usize, Refusal> {
 /// Return the original index of every enabled, healthy logical processor,
 /// without renumbering its firmware identity: the BSP, then the first thread
 /// of each other physical core by location, then each core's second thread by
-/// location, and so on. Assignment takes a prefix (`assignment_count`), so a
+/// location, and so on. Among cores of one rank those listed with a second
+/// thread come first: on Intel's hybrid processors only the performance cores have
+/// one, and Meteor Lake numbers its efficiency cores first, so a Core Ultra
+/// 5 125H ran macOS on one performance core and seven efficiency cores with
+/// three performance cores parked (0.6.5). Where every core has as many
+/// threads, or the performance cores come first, the order is by location.
+/// Assignment takes a prefix (`assignment_count`), so a
 /// host with enough physical cores gives every PE a core of its own. No AP is
 /// started and no capability is inferred here.
 pub fn select(processors: &[Processor]) -> Result<Vec<usize>, Refusal> {
@@ -953,7 +959,17 @@ pub fn select(processors: &[Processor]) -> Result<Vec<usize>, Refusal> {
         };
         ranked.push((rank, index, location, order));
     }
-    ranked.sort_by_key(|&(rank, index, location, order)| (index != bsp, rank, location, order));
+    // Every listed thread counts, one left out too: what it says of its core
+    // holds, and the order stays the same once an AP is left out.
+    let threads = |location| {
+        processors
+            .iter()
+            .filter(|processor| processor.location == location)
+            .count()
+    };
+    ranked.sort_by_cached_key(|&(rank, index, location, order)| {
+        (index != bsp, rank, threads(location) < 2, location, order)
+    });
     Ok(ranked.into_iter().map(|(_, index, _, _)| index).collect())
 }
 
@@ -1031,6 +1047,69 @@ pub fn enabled_unselected<'a>(
             processor.flags & ENABLED != 0 && !selected.contains(&(*index as u32))
         })
         .map(|(index, _)| index))
+}
+
+/// The inventory of firmware without UEFI MP Services, from the ACPI MADT
+/// (`madt`, the whole table) as Linux's `acpi_parse_lapic` and
+/// `acpi_parse_x2apic` read it: each enabled local APIC or x2APIC entry
+/// once, in table order, numbered from 0. Without MP Services no AP can run
+/// Stela's observation before ExitBootServices, so only the boot processor
+/// (APIC ID `bsp`) is marked healthy and runs a PE; every other enabled
+/// processor is enabled and unhealthy, which keeps it out of the PEs and
+/// still gets it INIT at the handoff ([`enabled_unselected`]), as Linux
+/// sends INIT to every processor the MADT lists. Locations are left for
+/// [`place_by_apic_id`]. `None` when the table is malformed or does not
+/// list the boot processor.
+pub fn madt_inventory(madt: &[u8], bsp: u64) -> Option<Vec<Processor>> {
+    const ENTRIES: usize = 44;
+    let length = usize::try_from(u32::from_le_bytes(madt.get(4..8)?.try_into().ok()?)).ok()?;
+    let table = madt.get(..length)?;
+    let mut ids: Vec<u64> = Vec::new();
+    let mut at = ENTRIES;
+    while let Some(&[kind, size]) = table.get(at..at + 2) {
+        let entry = table
+            .get(at..at + usize::from(size))
+            .filter(|_| size >= 2)?;
+        let word = |offset: usize| {
+            entry
+                .get(offset..offset + 4)
+                .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+        };
+        let found = match kind {
+            // Processor Local APIC: UID, APIC ID, flags.
+            0 if size >= 8 => Some((u64::from(entry[3]), word(4)?, 0xff)),
+            // Processor Local x2APIC: reserved, x2APIC ID, flags, UID.
+            9 if size >= 16 => Some((u64::from(word(4)?), word(8)?, 0xffff_ffff)),
+            _ => None,
+        };
+        if let Some((id, flags, invalid)) = found
+            && flags & 1 != 0
+            && id != invalid
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+        at += usize::from(size);
+    }
+    if !ids.contains(&bsp) {
+        return None;
+    }
+    Some(
+        ids.into_iter()
+            .enumerate()
+            .map(|(number, apic_id)| Processor {
+                processor_number: number as u32,
+                apic_id,
+                flags: if apic_id == bsp {
+                    BSP | ENABLED | HEALTHY
+                } else {
+                    ENABLED
+                },
+                topology_version: 1,
+                ..Processor::default()
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]

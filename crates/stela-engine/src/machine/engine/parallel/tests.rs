@@ -708,6 +708,49 @@ fn mail_for_a_pe_that_does_not_read_it_stays_bounded() {
     assert_eq!(count(|m| matches!(m, Maintenance::Code(Some(_)))), 0);
 }
 
+/// A JIT `IC IVAU` burst larger than the old 64-page cap stays per-page up
+/// through [`MAIL_SCOPES`] and only collapses to a whole invalidation past it.
+#[test]
+fn a_large_code_invalidation_burst_stays_per_page() {
+    let (hub, _) = hub(2);
+    for page in 0..MAIL_SCOPES as u64 {
+        hub.broadcast(0, &[Maintenance::Code(Some(page << 14))]);
+    }
+    let mail = hub.take(1).unwrap();
+    let per_page = mail
+        .maintenance
+        .iter()
+        .filter(|m| matches!(m, Maintenance::Code(Some(_))))
+        .count();
+    let whole = mail
+        .maintenance
+        .iter()
+        .filter(|m| matches!(m, Maintenance::Code(None)))
+        .count();
+    assert_eq!(per_page, MAIL_SCOPES);
+    assert_eq!(whole, 0);
+
+    // One page past `MAIL_SCOPES` collapses the burst into a whole invalidation.
+    for page in 0..=MAIL_SCOPES as u64 {
+        hub.broadcast(0, &[Maintenance::Code(Some(page << 14))]);
+    }
+    let mail = hub.take(1).unwrap();
+    assert_eq!(
+        mail.maintenance
+            .iter()
+            .filter(|m| matches!(m, Maintenance::Code(Some(_))))
+            .count(),
+        0
+    );
+    assert_eq!(
+        mail.maintenance
+            .iter()
+            .filter(|m| matches!(m, Maintenance::Code(None)))
+            .count(),
+        1
+    );
+}
+
 /// A run of TLBIs by page, as XNU's and SPTM's loops send them, merges
 /// into one range a sleeping PE applies at once: no invalidation of
 /// everything, and the kernel's contexts outlive it.
@@ -4635,6 +4678,145 @@ fn a_serving_pe_waits_for_a_line_change_only_while_it_takes_a_line() {
     }
 }
 
+/// A gate call's service, which sends the calling PE an IPI from another
+/// core while the call runs, as AppleARMWatchdogTimer's check-in does
+/// while a GPU call holds that PE, and notes what the PE's inbox showed.
+struct IpiDuringCall {
+    hub: Arc<Hub>,
+    host: Arc<AtomicU64>,
+    /// Whether the PE served, and whether the IPI marked it, at the IPI.
+    seen: std::sync::Mutex<Option<(bool, u64)>>,
+}
+
+impl stela_contracts::gate::GateService for IpiDuringCall {
+    fn connect(&self) -> Result<core::num::NonZeroU64, &'static str> {
+        Err("no connections")
+    }
+    fn disconnect(&self, _: core::num::NonZeroU64) {}
+    fn serve(
+        &self,
+        _: core::num::NonZeroU64,
+        _: u64,
+        _: &mut dyn crate::machine::engine::CallerMemory,
+    ) -> Result<(), crate::machine::engine::CallerFault> {
+        self.host.store(2000, Ordering::SeqCst);
+        self.hub.lines_changed_unwoken(0);
+        self.hub.wake(0);
+        let inbox = &self.hub.inboxes[0];
+        *self.seen.lock().unwrap() = Some((
+            inbox.serving.load(Ordering::SeqCst) != NOT_SERVING,
+            inbox.serving_lines.load(Ordering::SeqCst),
+        ));
+        // The call runs on for seconds of host time.
+        self.host.store(2000 + 10 * SERVED_STALL, Ordering::SeqCst);
+        Ok(())
+    }
+    fn import(
+        &self,
+        _: core::num::NonZeroU64,
+        _: &[stela_contracts::gate::MemoryRange],
+        _: core::num::NonZeroU64,
+    ) -> Result<core::num::NonZeroU64, &'static str> {
+        Err("no imports")
+    }
+    fn retired(&self) -> Option<core::num::NonZeroU64> {
+        None
+    }
+    fn quiesced(&self) -> bool {
+        true
+    }
+    fn signaled(&self) -> bool {
+        false
+    }
+    fn bundle(&self, _: stela_contracts::gate::BundleReport) {}
+}
+
+/// A board whose only work is one gate call.
+struct GateBoard(Option<crate::machine::engine::GateCall>);
+
+impl Devices for GateBoard {
+    fn read(&mut self, _: usize, _: u64, _: u8, _: u64) -> Result<u64, DeviceError> {
+        Ok(0)
+    }
+    fn write(&mut self, _: usize, _: u64, _: u8, _: u64, _: u64) -> Result<(), DeviceError> {
+        Ok(())
+    }
+    fn lines(&mut self, _: usize, _: u64) -> Lines {
+        Lines::default()
+    }
+    fn take_call(&mut self, _: usize) -> Option<crate::machine::engine::GateCall> {
+        self.0.take()
+    }
+}
+
+/// The reported shape of "WDT timeout: CPU 7 failed to respond": a GPU
+/// call held its PE 12.7 s inside a gate store at EL0, which held nothing
+/// of the shared count, so the IPI of AppleARMWatchdogTimer's check-in
+/// went unanswered while the count ran on to its next check. The PE now
+/// stays reachable while its call runs: the IPI kicks its core and marks
+/// it for the count's hold, the wait is counted for the boot log, and the
+/// PE serves nothing once the call ends.
+#[test]
+fn an_ipi_to_a_pe_in_a_gate_call_marks_it_for_the_count() {
+    use crate::machine::exception::{DAIF_F, DAIF_I};
+    for (daif, accepts) in [(0, true), (DAIF_I | DAIF_F, false)] {
+        let kicks = Arc::new(AtomicUsize::new(0));
+        let host = Arc::new(AtomicU64::new(1000));
+        let hub = Hub::new(
+            1,
+            Served {
+                kicks: Arc::clone(&kicks),
+                host: Arc::clone(&host),
+            },
+        );
+        hub.set_live(0, true);
+        let service = Arc::new(IpiDuringCall {
+            hub: Arc::clone(&hub),
+            host: Arc::clone(&host),
+            seen: std::sync::Mutex::new(None),
+        });
+        let request = stela_contracts::gate::GateRequest::Serve {
+            gate: 0,
+            connection: core::num::NonZeroU64::MIN,
+            record: 0,
+        };
+        let call = crate::machine::engine::GateCall::new(
+            0,
+            Arc::clone(&service) as Arc<dyn stela_contracts::gate::GateService>,
+            request,
+        );
+        let mut machine = super::super::tests::board(&[], GateBoard(Some(call)), Vec::new());
+        machine.cpu.pstate.daif = daif;
+        machine.derived_changed();
+        machine.enter_parallel(Arc::clone(&hub)).unwrap();
+        machine.device_transfer(0).unwrap();
+        let seen = service.seen.lock().unwrap().take();
+        assert_eq!(
+            seen,
+            Some((true, if accepts { 2000 } else { 0 })),
+            "it serves while its call runs; DAIF {daif:#x}"
+        );
+        assert_eq!(
+            kicks.load(Ordering::SeqCst),
+            usize::from(accepts),
+            "an IPI it takes kicks its core"
+        );
+        let waits = hub.take_gate_waits();
+        if accepts {
+            let waited = 10 * SERVED_STALL;
+            assert_eq!(waits, (1, waited, waited));
+        } else {
+            assert_eq!(waits, (0, 0, 0), "a masked line is no guest work");
+        }
+        assert_eq!(
+            hub.inboxes[0].serving.load(Ordering::SeqCst),
+            NOT_SERVING,
+            "it serves nothing once the call ends"
+        );
+        assert_eq!(hub.take_gate_waits(), (0, 0, 0));
+    }
+}
+
 /// Registers at [`OWN`] served under their own lock: a read gives how many
 /// writes came before it; a write of 1 raises PE 1's IRQ and of 0 lowers
 /// it, each change queued for the board.
@@ -4806,4 +4988,67 @@ fn every_board_hold_hands_on_queued_line_changes_first() {
     );
     // Nothing waits now: a hold hands on nothing.
     assert_eq!(home.with(|devices| devices.deliveries), 1);
+}
+
+/// Empty turns of a wait in the engine leave `pending` and `mail_spare`
+/// untouched; mail that arrives during the wait still signals events,
+/// applies or defers maintenance, acknowledges its serial, swaps the spare
+/// buffer into the inbox, and reposts a start for `read_mail`.
+#[test]
+fn wait_for_others_skips_empty_inboxes_and_drains_posted_mail() {
+    let (hub, _) = hub(2);
+    let mut machine = first_of_two(&[0xd503_201f], &hub);
+    machine.cpu.event = false;
+    machine.mail_spare = Vec::with_capacity(16);
+    let spare_ptr = machine.mail_spare.as_ptr();
+    let spare_cap = machine.mail_spare.capacity();
+
+    machine.wait_for_others(&hub).unwrap();
+    assert_eq!(machine.mail_spare.as_ptr(), spare_ptr);
+    assert_eq!(machine.mail_spare.capacity(), spare_cap);
+    assert_eq!(hub.inboxes[0].mail.lock().unwrap().maintenance.capacity(), 0);
+    assert!(!machine.cpu.event);
+    assert!(machine.deferred_code.is_empty());
+
+    assert!(hub.enter_active(0));
+    machine.post(Maintenance::Code(Some(0x4000)));
+    machine.send_outgoing();
+    let other = Arc::clone(&hub);
+    machine.host.on_relax = Some(Box::new(move |turns| match turns {
+        2 => {
+            assert_eq!(
+                other.inboxes[0].mail.lock().unwrap().maintenance.capacity(),
+                0
+            );
+            other.event(1);
+            assert_eq!(
+                other.broadcast(1, &[Maintenance::TlbAll, Maintenance::Code(Some(0x8000))]),
+                [(0, 1)]
+            );
+            other.start(0, 0x9000);
+        }
+        3 => {
+            let mail = other.take(1).expect("posted mail");
+            other.acknowledge(1, mail.serial);
+        }
+        _ => {}
+    }));
+    machine.complete_maintenance().unwrap();
+    hub.leave_active(0);
+
+    assert_eq!(machine.host.relaxes, 3);
+    assert!(machine.cpu.event);
+    assert_eq!(machine.statistics.itlb_drops[4], 1);
+    assert_eq!(machine.deferred_code, [Some(0x8000)]);
+    assert_eq!(hub.inboxes[0].applied.load(Ordering::Acquire), 1);
+    assert_eq!(
+        hub.inboxes[0].mail.lock().unwrap().maintenance.as_ptr(),
+        spare_ptr
+    );
+    assert_eq!(
+        hub.inboxes[0].mail.lock().unwrap().maintenance.capacity(),
+        spare_cap
+    );
+    assert!(hub.pending(0));
+    assert_eq!(hub.take(0).and_then(|mail| mail.start), Some(0x9000));
 }

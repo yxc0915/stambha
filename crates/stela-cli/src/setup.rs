@@ -53,6 +53,7 @@
 //! restore bundles. Every path takes `--dry-run`. A `stela.efi`
 //! whose mount interface (`stela_loader::mount_interface`) differs from this
 //! `stela`'s is refused.
+mod added;
 mod addresses;
 mod assets;
 mod bundle;
@@ -74,6 +75,7 @@ mod medium;
 mod ownership;
 #[cfg(unix)]
 pub(crate) use ownership::hand_to_invoker;
+mod journal;
 mod prepare;
 mod record;
 mod release;
@@ -91,6 +93,15 @@ mod wizard;
 pub(crate) use command::{Command, Global};
 pub(crate) use elevation::hold_window;
 pub(crate) use installed::NextBoot;
+/// Hands what this run writes to `cache`, a folder in the user's home, back
+/// to them under sudo, as it is dropped.
+#[cfg(unix)]
+pub(crate) fn cache_handback(cache: &Path) -> impl Drop + use<> {
+    ownership::Handback::start(&[cache.to_path_buf()])
+}
+#[cfg(unix)]
+pub(crate) use sources::person_cache;
+
 pub(crate) use prepare::{cache_dir, download_dir, ensure_room};
 
 use crate::{efi, restore};
@@ -155,7 +166,19 @@ const CHOOSER_SECONDS: u32 = 5;
 /// The startup choice that installs macOS onto a setup's one install.
 const INSTALL_CHOICE: &str = "Install macOS";
 /// The startup choice that updates a setup's one install in place.
-const UPDATE_CHOICE: &str = "Update macOS";
+const UPDATE_CHOICE: &str = "Update macOS, keep my files";
+/// Why this release refuses every change of the stick's macOS (`update
+/// --macos`, the home menu's switch, finishing a switch): the update in
+/// place it prepares (its update restore and undo journal) did not pass its
+/// end-to-end test, so it waits for a later version.
+const MACOS_UPDATE_NOT_READY: &str = "Updating macOS from the stick isn't ready yet. It's coming \
+                                      in a later version. Your stick was not changed.";
+/// Why a switch to another macOS an earlier version began is not finished
+/// ([`Environment::macos_updates`]), said before anything changes.
+const SWITCH_NOT_FINISHED: &str = "An earlier Stambha stopped while it changed this stick's \
+                                   macOS, and this version can't finish that. Start over with \
+                                   `stambha create` on the stick's whole disk: it erases the \
+                                   stick, not the macOS on your PC.";
 thread_local! {
     /// Whether several plugged-in sticks hold Stela, so that a command a
     /// message names must name its stick.
@@ -700,6 +723,9 @@ struct Environment<'a> {
     /// The Mac models setup presents ([`SUPPORTED_MODELS`]); tests add
     /// their synthetic images' model.
     models: &'a [(&'a str, &'a str)],
+    /// Whether the stick's macOS may be changed ([`MACOS_UPDATE_NOT_READY`]):
+    /// off in this release; tests of the update code turn it on.
+    macos_updates: bool,
 }
 
 impl Environment<'_> {
@@ -867,7 +893,7 @@ fn stick_volume(host: &dyn Host, stick: &Path) -> Result<PathBuf> {
              installer on it with `stambha create {}`",
             disk.identifier,
             disk.name,
-            create::USB_VOLUME,
+            create::USB_VOLUME_NAMED,
             stick.display()
         )
     })
@@ -893,7 +919,7 @@ fn choose_setup(host: &dyn Host, words: &str) -> Result<(PathBuf, String)> {
         [one] => Ok(one.clone()),
         [] => bail!(
             "no mounted volume on this computer holds Stambha: plug in the stick and mount its \
-             STELA volume, or make an installer with `stambha create`"
+             STAMBHA volume (STELA on older sticks), or make an installer with `stambha create`"
         ),
         several => {
             let list: String = several
@@ -1093,6 +1119,7 @@ impl Request {
             bundle_revision: stela_loader::boot_bundle::REVISION,
             builds: builds::SUPPORTED,
             models: SUPPORTED_MODELS,
+            macos_updates: false,
         };
         let _mounted = Mounted::hold(environment.host);
         closed(environment.ui, self.act(&environment))
@@ -1172,7 +1199,7 @@ impl Request {
         &self,
         environment: &Environment<'_>,
         record: Record,
-        (allowed, skips): (bool, bool),
+        (allowed, skips, resize_store): (bool, bool, bool),
     ) -> Result<String> {
         let image = match &self.efi {
             Some(path) => path.clone(),
@@ -1190,6 +1217,7 @@ impl Request {
                 image_path: &image,
                 ipsw: self.ipsw.as_deref().filter(|_| self.macos.is_none()),
                 download_dir: self.download_dir.as_deref(),
+                translation_store_bytes: self.translation_store_bytes.filter(|_| resize_store),
                 dry_run: self.dry_run,
                 yes: self.yes || allowed,
                 skips,
@@ -1227,8 +1255,25 @@ impl Request {
         let action = std::mem::take(&mut self.action);
         #[cfg(test)]
         tests::DISPATCHED.with_borrow_mut(|done| done.push(tests::command_of(&action)));
+        // Refused before the stick is read or changed: `update --macos`
+        // would update Stambha first.
+        let changes_macos = match &action {
+            Action::UpdateOs => true,
+            Action::UpdateStela => self.macos.is_some(),
+            _ => false,
+        };
+        ensure!(
+            environment.macos_updates || !changes_macos,
+            MACOS_UPDATE_NOT_READY
+        );
         match action {
-            Action::Create => return self.create(environment),
+            Action::Create => {
+                let (dry_run, text) = (self.dry_run, self.create(environment)?);
+                if !dry_run {
+                    crate::report::note(None);
+                }
+                return Ok(text);
+            }
             Action::Status => return doctor::status(environment, &self.usb, self.full),
             Action::Uninstall => return uninstall(environment, &self.usb, self.dry_run),
             _ => {}
@@ -1279,6 +1324,7 @@ impl Request {
             // download: a large one is asked about, unless the menu's
             // choice named its size.
             Action::Repair if record.replacing.is_some() => {
+                ensure!(environment.macos_updates, SWITCH_NOT_FINISHED);
                 let build = record.replacing.clone().unwrap_or_default();
                 let mut text = String::new();
                 let record = match needs_update(environment, &record) {
@@ -1286,7 +1332,7 @@ impl Request {
                     true => {
                         // The question above asked to change a newer stick.
                         // Finishing a switch leaves the device skips.
-                        text = self.update_stela(environment, record, (true, false))?;
+                        text = self.update_stela(environment, record, (true, false, false))?;
                         if self.dry_run {
                             text.push_str(&format!(
                                 "  then          the switch to macOS {} goes on once Stambha is \
@@ -1307,7 +1353,8 @@ impl Request {
             // The repair reports and ends the device skips; a dry run does
             // not reach it.
             Action::Repair if needs_update(environment, &record) => {
-                let mut text = self.update_stela(environment, record, (false, self.dry_run))?;
+                let mut text =
+                    self.update_stela(environment, record, (false, self.dry_run, false))?;
                 match self.dry_run {
                     true => text.push_str(
                         "  then          the repair checks the rest once Stambha is updated\n",
@@ -1324,7 +1371,7 @@ impl Request {
             // The device skips end once the whole update is done.
             Action::UpdateStela => {
                 let (esp, dry_run) = (record.esp.clone(), self.dry_run);
-                let mut text = self.update_stela(environment, record, (false, true))?;
+                let mut text = self.update_stela(environment, record, (false, true, true))?;
                 if let Some(build) = self.macos.take() {
                     let next = Request {
                         action: Action::UpdateOs,
@@ -1335,6 +1382,10 @@ impl Request {
                 }
                 if !dry_run {
                     doctor::end_device_skips(&esp, "stambha update")?;
+                    let log = fs::read(esp.join(crate::efi::BOOT_LOG)).ok();
+                    let log =
+                        log.and_then(|region| stela_runtime::pc::boot_log::read(&region).ok());
+                    crate::report::note(log.map(|log| log.stream));
                 }
                 Ok(text)
             }

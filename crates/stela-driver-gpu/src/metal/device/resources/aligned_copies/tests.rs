@@ -405,6 +405,8 @@ fn a_large_sampled_surface_is_copied_only_where_used_and_changed() {
         row_copies(device)
     };
     assert_eq!(seeds(&mut device, &[note(Some(texture), 9)]), both);
+    // The CPU may have been writing still: the first named use copies again.
+    assert_eq!(commit(&mut device, &[note(Some(texture), 9)], &[]), both);
     assert_eq!(commit(&mut device, &[note(Some(texture), 9)], &[]), []);
     assert_eq!(commit(&mut device, &[note(Some(texture), 8)], &[]), both);
     // Another texture over the same surface (another connection's, as the
@@ -433,6 +435,69 @@ fn a_large_sampled_surface_is_copied_only_where_used_and_changed() {
     assert_eq!(commit(&mut device, &[note(Some(texture), 8)], &[]), []);
     device.destroy_texture(other).unwrap();
     device.destroy_texture(texture).unwrap();
+}
+
+/// A software decoder locks a pool's surface, which raises its seed, and
+/// writes the frame for milliseconds; unlocking changes no seed
+/// (`IOSurface::lock` and `unlock` in macOS 27.2's kernel). Meanwhile every
+/// command buffer of WindowServer may report the new seed of the texture it
+/// keeps over the surface, which copies the frame half written: the moving
+/// lock screen wallpaper showed green blocks and black bands, as the copy
+/// then passed for the finished frame's (#168). The command buffer that
+/// draws the frame names it at the same seed and copies it again.
+#[test]
+fn a_video_frame_copied_while_its_decoder_wrote_is_copied_again_when_drawn() {
+    let mut device = device();
+    let buffer = buffer(&mut device, 8 << 20);
+    let surface = descriptor(
+        PixelFormat::Ycbcr10_420_2p,
+        1920,
+        1080,
+        TextureUsage::SHADER_READ,
+    );
+    let planes = [
+        PlaneLayout {
+            offset: 0,
+            bytes_per_row: 3840,
+        },
+        PlaneLayout {
+            offset: 4 << 20,
+            bytes_per_row: 3840,
+        },
+    ];
+    let frame = device
+        .new_two_plane_texture(buffer, &surface, planes, 0)
+        .unwrap();
+    let both = [
+        (true, 0, 1920, [1920, 1080, 1]),
+        (true, 4 << 20, 960, [960, 540, 1]),
+    ];
+    let note = |seed| SurfaceNote {
+        texture: Some(frame),
+        surface: 42,
+        seed,
+    };
+    let commit = |device: &mut TestDevice, named: &[SurfaceNote], seeds: &[SurfaceNote]| {
+        let mut commands = device.new_command_buffer();
+        commands.surfaces.extend_from_slice(named);
+        commands.seeds.extend_from_slice(seeds);
+        device.commit(commands).unwrap();
+        row_copies(device)
+    };
+    // The frame before is drawn, then its surface returns to the pool.
+    assert_eq!(commit(&mut device, &[note(1)], &[]), both);
+    for seed in 2..5 {
+        // The decoder locked it: an unrelated command buffer reports it.
+        assert_eq!(commit(&mut device, &[], &[note(seed)]), both);
+        assert_eq!(commit(&mut device, &[], &[]), []);
+        // Handed over at the same seed, it is drawn: copied whole, once.
+        assert_eq!(commit(&mut device, &[note(seed)], &[]), both);
+        assert_eq!(commit(&mut device, &[note(seed)], &[]), []);
+        // A report of the seed it was named at tells nothing new.
+        assert_eq!(commit(&mut device, &[], &[note(seed)]), []);
+        assert_eq!(commit(&mut device, &[note(seed)], &[]), []);
+    }
+    device.destroy_texture(frame).unwrap();
 }
 
 /// The lock screen's aerial video frame: a 3840x2160 10-bit 4:2:0 surface
@@ -483,6 +548,92 @@ fn a_4k_ten_bit_video_frame_copies_both_planes_whole() {
     // The last chroma row ends inside the surface.
     assert!(chroma + 7680 * 1080 <= 27_872_768);
     device.destroy_texture(texture).unwrap();
+}
+
+/// jon's and dev64's lock screens showed the aerial video's lower rows as
+/// green blocks while its surfaces were held in use until sampled. A frame
+/// named for a new seed while its chroma's middle or last row reads all
+/// zero in guest memory is noted, with the command buffers in flight, so
+/// the next log tells a frame handed over unwritten from a copy that lost
+/// written rows. A written frame, a seed report alone and a seed already
+/// copied note nothing; a device notes 16 frames at most.
+#[test]
+fn a_video_frame_named_with_unwritten_chroma_rows_is_noted() {
+    let mut device = device();
+    let buffer = buffer(&mut device, 4 << 20);
+    let (memory, at, _) = device.buffer_memory(buffer).unwrap();
+    let surface = descriptor(
+        PixelFormat::Ycbcr8_420_2p,
+        1920,
+        1080,
+        TextureUsage::SHADER_READ,
+    );
+    let chroma = 2_097_152;
+    let planes = [
+        PlaneLayout {
+            offset: 0,
+            bytes_per_row: 1920,
+        },
+        PlaneLayout {
+            offset: chroma,
+            bytes_per_row: 1920,
+        },
+    ];
+    let frame = device
+        .new_two_plane_texture(buffer, &surface, planes, u32::from_be_bytes(*b"420v"))
+        .unwrap();
+    assert!(device.has_aligned_copy(frame));
+    while device.take_memory_note().is_some() {}
+    let note = |seed| SurfaceNote {
+        texture: Some(frame),
+        surface: 9,
+        seed,
+    };
+    let named = |device: &mut TestDevice, seed| {
+        let mut commands = device.new_command_buffer();
+        commands.surfaces.push(note(seed));
+        device.commit(commands).unwrap();
+        device.take_memory_note()
+    };
+    // Nothing written: both rows read zero.
+    let unwritten = named(&mut device, 1).expect("noted");
+    assert!(
+        unwritten.starts_with(
+            "VIDEO FRAME UNWRITTEN surface=9 seed=1 Ycbcr8_420_2p 1920x1080: a command buffer \
+             names it with its chroma's middle row zero and last row zero in guest memory, 0 \
+             command buffers in flight"
+        ),
+        "{unwritten}"
+    );
+    // The decoder wrote every chroma row (neutral grey, 128).
+    let chroma_rows = alloc::vec![128u8; 1920 * 540];
+    device
+        .backend()
+        .write_memory(memory, at + chroma, &chroma_rows)
+        .unwrap();
+    assert_eq!(named(&mut device, 2), None);
+    // Its next frame stopped before the last row.
+    device
+        .backend()
+        .write_memory(memory, at + chroma + 1920 * 539, &[0; 1920])
+        .unwrap();
+    let late = named(&mut device, 3).expect("noted");
+    assert!(
+        late.contains("seed=3") && late.contains("middle row written and last row zero"),
+        "{late}"
+    );
+    // Not named for a new seed: no look.
+    assert_eq!(named(&mut device, 3), None);
+    let mut commands = device.new_command_buffer();
+    commands.seeds.push(note(4));
+    device.commit(commands).unwrap();
+    assert_eq!(device.take_memory_note(), None);
+    // At most 16 a device.
+    let noted = (5..40)
+        .filter(|&seed| named(&mut device, seed).is_some())
+        .count();
+    assert_eq!(noted, 14);
+    device.destroy_texture(frame).unwrap();
 }
 
 /// A surface below a 1920x1080 frame keeps sampling its rows in

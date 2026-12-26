@@ -11,6 +11,8 @@ use crate::wifi::{
 };
 use core::mem::ManuallyDrop;
 const OS_MCC_SOURCE: u8 = 9;
+/// `MCC_RESP_ILLEGAL`: the firmware did not take the country asked for.
+const ILLEGAL: u32 = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CountryIoError {
     Unavailable,
@@ -74,6 +76,9 @@ pub struct Ax200Country<'a, Q: BootIo, B: BiosIo, O: CountryIo> {
     response: Option<CommandResponse>,
     profile: Option<mcc::Response>,
     channels: Vec<ChannelObservation>,
+    /// The country answer the scan stage started on allowed no channel, so
+    /// the scans listen on the world channels; a later answer ends it.
+    world_passive: bool,
     first_error: Option<Ax200CountryError>,
 }
 /// Internal split of the original owner; no diagnostic can construct it.
@@ -82,6 +87,8 @@ pub(super) struct ScanPolicyParts<'s, 'a, Q: BootIo, B: BiosIo, O: CountryIo> {
     pub(super) os: &'s mut O,
     pub(super) selection: &'s SelectedCountry,
     pub(super) channels: &'s [ChannelObservation],
+    /// [`Ax200Country::world_passive`].
+    pub(super) world: bool,
 }
 impl<'a, Q: BootIo, B: BiosIo, O: CountryIo> Ax200Country<'a, Q, B, O> {
     /// A later `MCC_UPDATE_CMD`'s `profile` and the rules of its country take
@@ -103,11 +110,25 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo> Ax200Country<'a, Q, B, O> {
             .profile
             .channel_inventory();
         self.channels = profile.channel_observations(inventory)?;
+        // A later answer is the card's word: what it bars stays barred.
+        self.world_passive = false;
         self.profile = Some(profile);
         if let Some(selection) = &mut self.selection {
             selection.country = country;
         }
         Ok(())
+    }
+    /// A country answer that marks no channel valid, as a card whose own
+    /// answer allows none.
+    #[cfg(test)]
+    pub(in crate::wifi::intel::boot) fn invalidate_channels(&mut self) {
+        for observation in &mut self.channels {
+            observation.valid = false;
+        }
+    }
+    /// Listen on the world channels while this answer stands.
+    pub(super) fn set_world_passive(&mut self) {
+        self.world_passive = true;
     }
     pub(super) fn scan_policy_parts(&mut self) -> Option<ScanPolicyParts<'_, 'a, Q, B, O>> {
         if self.phase != Ax200CountryPhase::MacContextRequired || self.first_error.is_some() {
@@ -118,6 +139,7 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo> Ax200Country<'a, Q, B, O> {
             os: &mut self.os,
             selection: self.selection.as_ref()?,
             channels: &self.channels,
+            world: self.world_passive,
         })
     }
 }
@@ -147,6 +169,7 @@ impl<'a, Q: BootIo, B: BiosIo> Ax200BoardPolicy<'a, Q, B> {
             response: None,
             profile: None,
             channels: Vec::new(),
+            world_passive: false,
             first_error: None,
         })
     }
@@ -411,20 +434,35 @@ impl<Q: BootIo, B: BiosIo, O: CountryIo> Ax200Country<'_, Q, B, O> {
                     .channel_observations(inventory)
                     .map_err(Ax200CountryError::Inventory)?;
                 let requested = self.request.unwrap().country;
-                if profile.country != requested {
+                // The world domain is the firmware's own answer, whichever
+                // country was asked for and whatever the status says of it
+                // (PR #48; a 8086:a0f0 answers "IN" with "00"). The channels
+                // are then the firmware's world channels.
+                let world_fallback =
+                    profile.country == *b"00" && (requested != *b"00" || profile.status == ILLEGAL);
+                // The firmware kept the country it had, as an AX200 asked for
+                // the country it already reports does. Linux's
+                // `iwl_mvm_update_mcc` reads no status: the profile that came
+                // back stands.
+                let kept = profile.status == ILLEGAL && profile.country == requested;
+                // MCC_UPDATE can come back with no channels: status 1 (profile
+                // unchanged), or status 4 (the country asked for was not
+                // taken), as the AX210's world fallback has.
+                // Reuse the channels from the init-time MCC response so the
+                // scan plan isn't empty.
+                if self.channels.is_empty() && (profile.status == 1 || world_fallback || kept) {
+                    self.channels = self.board.scan.mcc.channels().to_vec();
+                }
+                if profile.country != requested && !world_fallback {
                     return Err(Ax200CountryError::CountryMismatch {
                         requested,
                         returned: profile.country,
                     });
                 }
-                // MCC_RESP_ILLEGAL for the world domain, which the CNVi
-                // bring-up takes as the firmware's own (PR #48).
-                let world_fallback =
-                    self.cnvi_bring_up() && requested == *b"00" && profile.status == 4;
-                if !matches!(profile.status, 0 | 1) && !world_fallback {
+                if !matches!(profile.status, 0 | 1) && !world_fallback && !kept {
                     return Err(Ax200CountryError::Rejected(profile.status));
                 }
-                if !world_fallback && profile.source != OS_MCC_SOURCE {
+                if !world_fallback && !kept && profile.source != OS_MCC_SOURCE {
                     return Err(Ax200CountryError::SourceMismatch(profile.source));
                 }
                 self.check_selection()?;

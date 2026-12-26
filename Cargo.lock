@@ -237,6 +237,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ff2a8126fff0f8c839080d619675a585e61720bb12d2baceae45769fd66f155"
 dependencies = [
  "find-msvc-tools",
+ "jobserver",
+ "libc",
  "shlex",
 ]
 
@@ -1279,6 +1281,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jobserver"
+version = "0.1.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+dependencies = [
+ "getrandom 0.4.3",
+ "libc",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2118,7 +2130,7 @@ dependencies = [
 
 [[package]]
 name = "stela-boot-core"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "serde_json",
  "sha2",
@@ -2139,7 +2151,7 @@ dependencies = [
 
 [[package]]
 name = "stela-c-build"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "cc",
  "libc",
@@ -2150,7 +2162,7 @@ dependencies = [
 
 [[package]]
 name = "stela-cli"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -2194,7 +2206,7 @@ dependencies = [
 
 [[package]]
 name = "stela-compiler"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "rustc_apfloat",
  "serde",
@@ -2203,14 +2215,14 @@ dependencies = [
 
 [[package]]
 name = "stela-contracts"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "stela-crypto"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "aes 0.8.4",
  "chacha20 0.10.2",
@@ -2224,7 +2236,7 @@ dependencies = [
 
 [[package]]
 name = "stela-dev"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -2243,7 +2255,7 @@ dependencies = [
 
 [[package]]
 name = "stela-driver-audio"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "sha2",
  "stela-driver-base",
@@ -2252,7 +2264,7 @@ dependencies = [
 
 [[package]]
 name = "stela-driver-base"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "cc",
  "sha2",
@@ -2264,7 +2276,7 @@ dependencies = [
 
 [[package]]
 name = "stela-driver-core"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "sha2",
  "stela-contracts",
@@ -2273,7 +2285,7 @@ dependencies = [
 
 [[package]]
 name = "stela-driver-gpu"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "ash",
  "cc",
@@ -2291,7 +2303,7 @@ dependencies = [
 
 [[package]]
 name = "stela-driver-net"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "aes 0.8.4",
  "hmac",
@@ -2307,7 +2319,7 @@ dependencies = [
 
 [[package]]
 name = "stela-driver-storage"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "stela-driver-base",
  "stela-driver-core",
@@ -2315,7 +2327,7 @@ dependencies = [
 
 [[package]]
 name = "stela-drivers"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "sha2",
  "stela-contracts",
@@ -2330,7 +2342,7 @@ dependencies = [
 
 [[package]]
 name = "stela-engine"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "anyhow",
  "hex",
@@ -2349,14 +2361,14 @@ dependencies = [
 
 [[package]]
 name = "stela-fingerprint"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "sha2",
 ]
 
 [[package]]
 name = "stela-formats"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "crypto-bigint",
  "hex",
@@ -2374,7 +2386,7 @@ dependencies = [
 
 [[package]]
 name = "stela-gpu-maintenance"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -2391,7 +2403,7 @@ dependencies = [
 
 [[package]]
 name = "stela-linux"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "cc",
  "libc",
@@ -2405,7 +2417,7 @@ dependencies = [
 
 [[package]]
 name = "stela-loader"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "anyhow",
  "hex",
@@ -2428,7 +2440,7 @@ dependencies = [
 
 [[package]]
 name = "stela-metal-input"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "stela-contracts",
  "stela-crypto",
@@ -2436,7 +2448,7 @@ dependencies = [
 
 [[package]]
 name = "stela-runtime"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "anyhow",
  "getrandom 0.2.17",
@@ -2454,6 +2466,7 @@ dependencies = [
  "stela-drivers",
  "stela-engine",
  "stela-formats",
+ "stela-loader",
  "stela-soc",
  "stela-soc-data",
  "stela-tls",
@@ -2462,9 +2475,10 @@ dependencies = [
 
 [[package]]
 name = "stela-soc"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "aes 0.8.4",
+ "aes-gcm 0.11.1",
  "hex",
  "hmac",
  "p256",
@@ -2482,7 +2496,7 @@ dependencies = [
 
 [[package]]
 name = "stela-soc-data"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "hex",
  "sha2",
@@ -2493,7 +2507,7 @@ dependencies = [
 
 [[package]]
 name = "stela-tls"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "aes 0.9.3",
  "aes-gcm 0.11.1",
@@ -3083,7 +3097,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.6.2"
+version = "0.6.7"
 dependencies = [
  "anyhow",
  "clap",

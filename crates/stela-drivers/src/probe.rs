@@ -21,7 +21,7 @@ use crate::{
         virtio::VirtioNet,
     },
     storage::{ahci, nvme, rtsx, sdhci, virtio},
-    usb::{self, bluetooth::UsbHci, cdc::UsbNet, ethernet::UsbEthernet, xhci},
+    usb::{self, bluetooth::UsbHci, cdc::UsbNet, ethernet::UsbEthernet, iphone::UsbIphone, xhci},
 };
 use alloc::{boxed::Box, rc::Rc, string::String, sync::Arc, vec::Vec};
 use core::fmt;
@@ -35,6 +35,7 @@ mod companion;
 pub mod d3cold;
 #[cfg(feature = "native-acpi")]
 pub mod gpu_methods;
+pub mod hand_back;
 #[cfg(feature = "native-acpi")]
 mod i2c;
 #[cfg(feature = "native-acpi")]
@@ -62,10 +63,35 @@ pub fn rtl8852ce(function: &crate::bus::pci::Identity) -> bool {
         && crate::net::wifi::realtek::identity::RTL8852C_DEVICES.contains(&function.device)
 }
 
+/// Whether `function` is an RTL8852BE: a Wi-Fi function of
+/// `rtw89_8852be_id_table` (`rtw8852be.c`: 10ec:b852 and 10ec:b85b, the
+/// devices of `chip::RTL8852B`), which the scan brings up with rtw89 as an
+/// RTL8852CE is (`native::Kind::Rtw89Wifi`), experimental: none has run
+/// here. The RTL8852BT (10ec:b520) and RTL8851BE (10ec:b851) are other
+/// chips.
+pub fn rtl8852be(function: &crate::bus::pci::Identity) -> bool {
+    function.vendor == 0x10ec
+        && function.class[..2] == [2, 0x80]
+        && crate::net::wifi::realtek::chip::RTL8852B
+            .devices
+            .contains(&function.device)
+}
+
+/// The rtw89 chip `function` is, for the boot log's words: an RTL8852BE
+/// ([`rtl8852be`]) or else the RTL8852CE.
+fn rtw89_variant(function: &crate::bus::pci::Identity) -> net::wifi::realtek::ax::Variant {
+    if rtl8852be(function) {
+        net::wifi::realtek::ax::Variant::Rtl8852B
+    } else {
+        net::wifi::realtek::ax::Variant::Rtl8852C
+    }
+}
+
 /// Whether the scan can start a Wi-Fi station on `function` today, given a
 /// `--wifi` network. Each claim goes through the mount's cold preparation
 /// and so may set Bus Master once its chip is proven quiescent:
-/// - an RTL8852CE ([`rtl8852ce`]), quiesced through its own registers;
+/// - an RTL8852CE ([`rtl8852ce`]), or an RTL8852BE ([`rtl8852be`],
+///   experimental), quiesced through its own registers;
 /// - an Intel radio `iwl_pci_probe` identifies (with `native-acpi`, which
 ///   its platform configuration needs), an MT7921, MT7922 or MT7925, or an
 ///   RTL8822CE or RTL8821CE, each quiesced by a reset (`native::wifi_claim`, experimental: no such chip
@@ -79,8 +105,8 @@ pub fn wifi_starts(function: &crate::bus::pci::Identity) -> bool {
     let intel = cfg!(feature = "native-acpi")
         && function.vendor == 0x8086
         && crate::net::wifi::intel::identity::device(function.device).is_some();
-    // MT7921, MT7922 (ITTIM's 0b48:7922 among them) and MT7925; an MT7920
-    // has no chip there.
+    // MT7902, MT7920 (experimental), MT7921, MT7922 (ITTIM's 0b48:7922
+    // among them) and MT7925.
     let mt792x = crate::net::wifi::mediatek::identity::PciIdentity {
         vendor: function.vendor,
         device: function.device,
@@ -95,7 +121,16 @@ pub fn wifi_starts(function: &crate::bus::pci::Identity) -> bool {
             || crate::net::wifi::realtek::chip::RTL8821C
                 .devices
                 .contains(&function.device));
-    rtl8852ce(function) || (wireless && (intel || mt792x || rtw88))
+    // The BCM4350 (experimental), a FullMAC chip.
+    let brcmfmac =
+        crate::net::wifi::broadcom::Chip::of_pci(function.vendor, function.device).is_some();
+    // The Wireless-AC 3165 (experimental), once the boot asks for it.
+    let gen1 = cfg!(feature = "native-acpi")
+        && crate::net::wifi::intel::gen1::is(function.vendor, function.device)
+        && crate::net::wifi::intel::gen1::enabled();
+    rtl8852ce(function)
+        || rtl8852be(function)
+        || (wireless && (intel || gen1 || mt792x || rtw88 || brcmfmac))
 }
 
 /// A controller refusal keeps its original typed details for boot diagnostics.
@@ -123,6 +158,7 @@ pub enum Error {
     IntelWifi(net::wifi::intel::attach::AttachError),
     MediatekWifi(net::wifi::mediatek::attach::AttachError),
     RealtekWifi(net::wifi::realtek::attach::AttachError),
+    IntelWifi7000(net::wifi::intel::gen1::attach::AttachError),
     /// An RTL8852CE whose bring-up to running firmware failed, at a step.
     Rtw89Wifi(net::wifi::realtek::ax::BringUpError),
     /// An RTL8852CE that became no station for another reason: no
@@ -132,6 +168,12 @@ pub enum Error {
     /// An RTL8852CE whose Bus Master could not be cleared again after its
     /// attach failed, and why.
     Rtw89BusMaster(Box<Error>),
+    /// An RTL8852BE's failure: the RTL8852CE's error it holds, which the
+    /// boot log words for the RTL8852BE ([`rtl8852be`]).
+    Rtl8852be(Box<Error>),
+    /// A Broadcom BCM4350 that became no station (experimental), at the
+    /// step its error names.
+    BroadcomWifi(Box<native::broadcom_wifi::BringUpError>),
     /// An Intel, MT7925 or RTL8822CE Wi-Fi function its claim kept sealed,
     /// with Bus Master off, because no reset proved it quiescent
     /// (`native::wifi_claim`).
@@ -172,9 +214,18 @@ impl fmt::Display for Error {
             Self::IntelWifi(error) => write!(f, "iwlwifi: {error}"),
             Self::MediatekWifi(error) => write!(f, "mt76: {error}"),
             Self::RealtekWifi(error) => write!(f, "rtw88: {error}"),
+            Self::IntelWifi7000(error) => write!(f, "iwlwifi 3165: {error}"),
             Self::Rtw89Wifi(error) => write!(f, "rtw89: {error}"),
             Self::Rtw89Station(error) => write!(f, "rtw89: {error}"),
             Self::Rtw89BusMaster(error) => write!(f, "rtw89: {RTW89_BUS_MASTER}: {error}"),
+            Self::Rtl8852be(error) => match &**error {
+                Self::Rtw89Wifi(_) | Self::Rtw89Station(_) | Self::Rtw89BusMaster(_) => {
+                    f.write_str("rtw89: ")?;
+                    rtl8852be_words(error, f)
+                }
+                error => error.fmt(f),
+            },
+            Self::BroadcomWifi(error) => write!(f, "brcmfmac: {error}"),
             Self::WifiClaim(chip, error) => write!(f, "Wi-Fi claim: {}: {error}", chip.name()),
             Self::WifiBusMaster(error, cleared) => {
                 write!(
@@ -364,6 +415,9 @@ pub enum Warning {
     /// An NVMe controller's namespaces were scanned one ID at a time in
     /// place of its refused or garbage active namespace list.
     NvmeScan(nvme::SequentialScan),
+    /// An NVMe controller's registers read all ones after its stop, and it
+    /// came back and was started.
+    NvmeSilence(Box<nvme::Silence>),
 }
 
 impl fmt::Display for Warning {
@@ -390,9 +444,14 @@ impl fmt::Display for Warning {
             ),
             Self::NvmeQuirks(quirks) => f.write_str(&quirks.describe()),
             Self::NvmeScan(scan) => write!(f, "{scan}"),
+            Self::NvmeSilence(silence) => write!(f, "{silence}"),
         }
     }
 }
+
+/// An SD or eMMC host whose slot holds no medium the driver can use.
+const EMPTY_SD_SLOT: &str = "SD or eMMC slot that reads empty; storage built in as eMMC behind it \
+     has no driver here";
 
 /// A host network adapter, as a raw Ethernet link.
 pub enum Adapter {
@@ -407,17 +466,52 @@ pub enum Adapter {
     Realtek(Realtek),
     Usb(UsbNet),
     UsbVendor(UsbEthernet),
+    /// An Apple iPhone's USB tethering link (Linux ipheth).
+    UsbIphone(UsbIphone),
+    /// No adapter: a port nothing is plugged into, for a PC without one.
+    Absent(Absent),
     Tg3(Box<native::Located<native::Tg3>>),
     Aqtion(Box<native::Located<net::aqtion::native::Attached>>),
     #[cfg(feature = "native-acpi")]
     IntelWifi(Box<native::Located<native::IntelWifi>>),
     MediatekWifi(Box<native::Located<native::MediatekWifi>>),
     RealtekWifi(Box<native::Located<native::RealtekWifi>>),
+    /// An Intel Wireless-AC 3165 (experimental, `net::wifi::intel::gen1`).
+    #[cfg(feature = "native-acpi")]
+    IntelWifi7000(Box<native::Located<native::IntelWifi7000>>),
     /// An RTL8852CE station (rtw89).
     Rtw89Wifi(Box<native::Located<native::Rtw89Wifi>>),
+    /// A Broadcom BCM4350 FullMAC station (brcmfmac), experimental.
+    BroadcomWifi(Box<native::Located<native::broadcom_wifi::Wifi>>),
+}
+
+/// The place of a network adapter on a PC that started without one: an
+/// Ethernet port with no cable, whose station address macOS keeps when a
+/// phone's USB tethering takes it over.
+pub struct Absent(pub net::Mac);
+
+impl Link for Absent {
+    fn mac(&self) -> net::Mac {
+        self.0
+    }
+    fn carrier(&mut self) -> bool {
+        false
+    }
+    fn transmit(&mut self, _frame: &[u8]) -> Result<(), net::LinkError> {
+        Ok(())
+    }
+    fn receive(&mut self) -> Result<Option<Vec<u8>>, net::LinkError> {
+        Ok(None)
+    }
 }
 
 impl Adapter {
+    /// Whether a USB adapter left the bus: plugged in again it is another
+    /// one, and this one never has a link again.
+    pub fn gone(&self) -> bool {
+        matches!(self, Self::Usb(device) if device.gone())
+    }
+
     /// Stable implementation name for diagnostics and driver verification.
     pub fn driver(&self) -> &'static str {
         match self {
@@ -429,23 +523,69 @@ impl Adapter {
             Self::Atl1c(_) => "atl1c",
             Self::Realtek(_) => "realtek",
             Self::Usb(_) => "usb-cdc",
+            Self::Absent(_) => "none",
+            Self::UsbIphone(_) => "ipheth",
             Self::Tg3(_) => "tg3",
             Self::Aqtion(_) => "atlantic",
             #[cfg(feature = "native-acpi")]
-            Self::IntelWifi(_) => "iwlwifi",
+            Self::IntelWifi(_) | Self::IntelWifi7000(_) => "iwlwifi",
             Self::MediatekWifi(_) => "mt792x",
             Self::RealtekWifi(_) => "rtw88_8822ce",
             Self::Rtw89Wifi(_) => "rtw89",
+            Self::BroadcomWifi(_) => "brcmfmac",
             Self::UsbVendor(device) => device.driver(),
         }
+    }
+
+    /// Whether the adapter's state line ([`Link::diagnostic`]) is logged
+    /// while its link is up and traffic flows, once a minute and at each
+    /// link loss, not only while it is silent: an Intel PCH MAC (I219),
+    /// which a 0.6.2 tester ran with its link up and lossy, slow traffic,
+    /// so its line never printed. The Intel 3165's radio, new here, too: its
+    /// line tells a send queue that stopped from an AP that fell silent.
+    pub fn states_while_up(&self) -> bool {
+        match self {
+            Self::Pch(_) => true,
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the choice of macOS's adapter leaves this one out of its wait
+    /// for a wired link (`network_link::wired_wait`), as it takes over by
+    /// itself. An Intel PCH port and an I225/I226 do too, but are still
+    /// waited for: a PC with a cable in it keeps starting on the cable.
+    pub fn unawaited(&self) -> bool {
+        self.adopts_station() && !matches!(self, Self::Pch(_) | Self::Igc(_))
+    }
+
+    /// A phone's USB tethering link, by the phone's maker and name: an
+    /// Android phone's RNDIS link or an iPhone's.
+    pub fn tethering(&self) -> Option<&str> {
+        match self {
+            Self::Usb(device) => device.tethering.as_deref(),
+            Self::UsbIphone(device) => Some(&device.tethering),
+            _ => None,
+        }
+    }
+
+    /// An iPhone that has not opened its tethering data path: plugged in
+    /// only to charge, not trusting this PC, or with Personal Hotspot off.
+    /// The network's choice neither waits for it nor prefers it.
+    pub fn idle_phone(&self) -> bool {
+        matches!(self, Self::UsbIphone(device) if !device.opened())
     }
 
     /// Whether the adapter is a Wi-Fi radio rather than a wired port.
     pub fn wireless(&self) -> bool {
         match self {
             #[cfg(feature = "native-acpi")]
-            Self::IntelWifi(_) => true,
-            Self::MediatekWifi(_) | Self::RealtekWifi(_) | Self::Rtw89Wifi(_) => true,
+            Self::IntelWifi(_) | Self::IntelWifi7000(_) => true,
+            Self::MediatekWifi(_)
+            | Self::RealtekWifi(_)
+            | Self::Rtw89Wifi(_)
+            | Self::BroadcomWifi(_) => true,
             _ => false,
         }
     }
@@ -462,14 +602,19 @@ impl Adapter {
             Self::Atl1c(device) => &device.location,
             Self::Realtek(device) => &device.location,
             Self::Usb(device) => &device.location,
+            Self::Absent(_) => "none",
             Self::UsbVendor(device) => &device.location,
+            Self::UsbIphone(device) => &device.location,
             Self::Tg3(device) => &device.location,
             Self::Aqtion(device) => &device.location,
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => &device.location,
             Self::MediatekWifi(device) => &device.location,
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => &device.location,
             Self::RealtekWifi(device) => &device.location,
             Self::Rtw89Wifi(device) => &device.location,
+            Self::BroadcomWifi(device) => &device.location,
         }
     }
 }
@@ -484,26 +629,40 @@ impl Link for Adapter {
         match self {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.diagnostic(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.diagnostic(),
             Self::Realtek(device) => device.diagnostic(),
             Self::Pch(device) => device.diagnostic(),
             Self::UsbVendor(device) => device.diagnostic(),
+            Self::UsbIphone(device) => device.diagnostic(),
             Self::Rtw89Wifi(device) => device.diagnostic(),
+            Self::BroadcomWifi(device) => device.diagnostic(),
             _ => None,
         }
     }
     /// The wired adapters whose drivers write their station address: the
-    /// RTL8168 family's and the AX88179/178A's.
+    /// RTL8168 family's, the AX88179/178A's and Intel's PCH ports' (I219),
+    /// which were stopped for the whole boot once macOS's network went to a
+    /// Wi-Fi chip, so that a cable did nothing.
     fn adopts_station(&self) -> bool {
         match self {
+            Self::Igc(device) => device.adopts_station(),
+            Self::Pch(device) => device.adopts_station(),
             Self::Realtek(device) => device.adopts_station(),
             Self::UsbVendor(device) => device.adopts_station(),
+            Self::Usb(device) => device.adopts_station(),
             _ => false,
         }
     }
     fn adopt_station(&mut self, mac: Mac) -> bool {
         match self {
+            Self::Igc(device) => device.adopt_station(mac),
+            Self::Pch(device) => device.adopt_station(mac),
             Self::Realtek(device) => device.adopt_station(mac),
             Self::UsbVendor(device) => device.adopt_station(mac),
+            Self::Usb(device) => device.adopt_station(mac),
+            // The phone takes no address but its own, as its driver says.
+            Self::UsbIphone(device) => device.adopt_station(mac),
             _ => false,
         }
     }
@@ -514,8 +673,11 @@ impl Link for Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.slowest_step(),
             Self::MediatekWifi(device) => device.slowest_step(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.slowest_step(),
             Self::RealtekWifi(device) => device.slowest_step(),
             Self::Rtw89Wifi(device) => device.slowest_step(),
+            Self::BroadcomWifi(device) => device.slowest_step(),
             _ => None,
         }
     }
@@ -530,14 +692,19 @@ impl Link for Adapter {
             Self::Atl1c(device) => device.mac(),
             Self::Realtek(device) => device.mac(),
             Self::Usb(device) => device.mac(),
+            Self::Absent(device) => device.mac(),
             Self::UsbVendor(device) => device.mac(),
+            Self::UsbIphone(device) => device.mac(),
             Self::Tg3(device) => device.mac(),
             Self::Aqtion(device) => device.mac(),
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.mac(),
             Self::MediatekWifi(device) => device.mac(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.mac(),
             Self::RealtekWifi(device) => device.mac(),
             Self::Rtw89Wifi(device) => device.mac(),
+            Self::BroadcomWifi(device) => device.mac(),
         }
     }
     fn carrier(&mut self) -> bool {
@@ -551,14 +718,19 @@ impl Link for Adapter {
             Self::Atl1c(device) => device.carrier(),
             Self::Realtek(device) => device.carrier(),
             Self::Usb(device) => device.carrier(),
+            Self::Absent(device) => device.carrier(),
             Self::UsbVendor(device) => device.carrier(),
+            Self::UsbIphone(device) => device.carrier(),
             Self::Tg3(device) => device.carrier(),
             Self::Aqtion(device) => device.carrier(),
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.carrier(),
             Self::MediatekWifi(device) => device.carrier(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.carrier(),
             Self::RealtekWifi(device) => device.carrier(),
             Self::Rtw89Wifi(device) => device.carrier(),
+            Self::BroadcomWifi(device) => device.carrier(),
         }
     }
     fn carrier_wait_us(&self) -> u64 {
@@ -572,14 +744,19 @@ impl Link for Adapter {
             Self::Atl1c(device) => device.carrier_wait_us(),
             Self::Realtek(device) => device.carrier_wait_us(),
             Self::Usb(device) => device.carrier_wait_us(),
+            Self::Absent(device) => device.carrier_wait_us(),
             Self::UsbVendor(device) => device.carrier_wait_us(),
+            Self::UsbIphone(device) => device.carrier_wait_us(),
             Self::Tg3(device) => device.carrier_wait_us(),
             Self::Aqtion(device) => device.carrier_wait_us(),
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.carrier_wait_us(),
             Self::MediatekWifi(device) => device.carrier_wait_us(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.carrier_wait_us(),
             Self::RealtekWifi(device) => device.carrier_wait_us(),
             Self::Rtw89Wifi(device) => device.carrier_wait_us(),
+            Self::BroadcomWifi(device) => device.carrier_wait_us(),
         }
     }
     fn signals(&self) -> bool {
@@ -593,14 +770,19 @@ impl Link for Adapter {
             Self::Atl1c(device) => device.signals(),
             Self::Realtek(device) => device.signals(),
             Self::Usb(device) => device.signals(),
+            Self::Absent(device) => device.signals(),
             Self::UsbVendor(device) => device.signals(),
+            Self::UsbIphone(device) => device.signals(),
             Self::Tg3(device) => device.signals(),
             Self::Aqtion(device) => device.signals(),
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.signals(),
             Self::MediatekWifi(device) => device.signals(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.signals(),
             Self::RealtekWifi(device) => device.signals(),
             Self::Rtw89Wifi(device) => device.signals(),
+            Self::BroadcomWifi(device) => device.signals(),
         }
     }
     fn retarget(&mut self, message: crate::bus::irq::MsiMessage) -> bool {
@@ -614,8 +796,11 @@ impl Link for Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.due_us(),
             Self::MediatekWifi(device) => device.due_us(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.due_us(),
             Self::RealtekWifi(device) => device.due_us(),
             Self::Rtw89Wifi(device) => device.due_us(),
+            Self::BroadcomWifi(device) => device.due_us(),
             _ => None,
         }
     }
@@ -624,7 +809,10 @@ impl Link for Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.take_diagnostic(),
             Self::MediatekWifi(device) => device.take_diagnostic(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.take_diagnostic(),
             Self::RealtekWifi(device) => device.take_diagnostic(),
+            Self::BroadcomWifi(device) => device.take_diagnostic(),
             _ => None,
         }
     }
@@ -633,8 +821,90 @@ impl Link for Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.take_join(),
             Self::MediatekWifi(device) => device.take_join(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.take_join(),
             Self::RealtekWifi(device) => device.take_join(),
             Self::Rtw89Wifi(device) => device.take_join(),
+            Self::BroadcomWifi(device) => device.take_join(),
+            _ => None,
+        }
+    }
+    /// A Wi-Fi radio's scan list, for the guest's own Wi-Fi menu.
+    fn scan_generation(&self) -> u64 {
+        match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.scan_generation(),
+            Self::MediatekWifi(device) => device.scan_generation(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.scan_generation(),
+            Self::RealtekWifi(device) => device.scan_generation(),
+            Self::Rtw89Wifi(device) => device.scan_generation(),
+            Self::BroadcomWifi(device) => device.scan_generation(),
+            _ => 0,
+        }
+    }
+    fn scan_results(&self) -> Vec<crate::net::Scanned> {
+        match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.scan_results(),
+            Self::MediatekWifi(device) => device.scan_results(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.scan_results(),
+            Self::RealtekWifi(device) => device.scan_results(),
+            Self::Rtw89Wifi(device) => device.scan_results(),
+            Self::BroadcomWifi(device) => device.scan_results(),
+            _ => Vec::new(),
+        }
+    }
+    fn request_scan(&mut self) -> bool {
+        match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.request_scan(),
+            Self::MediatekWifi(device) => device.request_scan(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.request_scan(),
+            Self::RealtekWifi(device) => device.request_scan(),
+            Self::Rtw89Wifi(device) => device.request_scan(),
+            Self::BroadcomWifi(device) => device.request_scan(),
+            _ => false,
+        }
+    }
+    fn hold_joins(&mut self, hold: bool) {
+        match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.hold_joins(hold),
+            Self::MediatekWifi(device) => device.hold_joins(hold),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.hold_joins(hold),
+            Self::RealtekWifi(device) => device.hold_joins(hold),
+            Self::Rtw89Wifi(device) => device.hold_joins(hold),
+            Self::BroadcomWifi(device) => device.hold_joins(hold),
+            _ => {}
+        }
+    }
+    fn join_network(&mut self, ssid: &[u8], secret: crate::net::wifi::network::Secret) -> bool {
+        match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.join_network(ssid, secret),
+            Self::MediatekWifi(device) => device.join_network(ssid, secret),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.join_network(ssid, secret),
+            Self::RealtekWifi(device) => device.join_network(ssid, secret),
+            Self::Rtw89Wifi(device) => device.join_network(ssid, secret),
+            Self::BroadcomWifi(device) => device.join_network(ssid, secret),
+            _ => false,
+        }
+    }
+    fn association(&self) -> Option<crate::net::Scanned> {
+        match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.association(),
+            Self::MediatekWifi(device) => device.association(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.association(),
+            Self::RealtekWifi(device) => device.association(),
+            Self::Rtw89Wifi(device) => device.association(),
+            Self::BroadcomWifi(device) => device.association(),
             _ => None,
         }
     }
@@ -649,14 +919,19 @@ impl Link for Adapter {
             Self::Atl1c(device) => device.transmit(frame),
             Self::Realtek(device) => device.transmit(frame),
             Self::Usb(device) => device.transmit(frame),
+            Self::Absent(device) => device.transmit(frame),
             Self::UsbVendor(device) => device.transmit(frame),
+            Self::UsbIphone(device) => device.transmit(frame),
             Self::Tg3(device) => device.transmit(frame),
             Self::Aqtion(device) => device.transmit(frame),
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.transmit(frame),
             Self::MediatekWifi(device) => device.transmit(frame),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.transmit(frame),
             Self::RealtekWifi(device) => device.transmit(frame),
             Self::Rtw89Wifi(device) => device.transmit(frame),
+            Self::BroadcomWifi(device) => device.transmit(frame),
         }
     }
     fn receive(&mut self) -> Result<Option<Vec<u8>>, LinkError> {
@@ -670,14 +945,19 @@ impl Link for Adapter {
             Self::Atl1c(device) => device.receive(),
             Self::Realtek(device) => device.receive(),
             Self::Usb(device) => device.receive(),
+            Self::Absent(device) => device.receive(),
             Self::UsbVendor(device) => device.receive(),
+            Self::UsbIphone(device) => device.receive(),
             Self::Tg3(device) => device.receive(),
             Self::Aqtion(device) => device.receive(),
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.receive(),
             Self::MediatekWifi(device) => device.receive(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.receive(),
             Self::RealtekWifi(device) => device.receive(),
             Self::Rtw89Wifi(device) => device.receive(),
+            Self::BroadcomWifi(device) => device.receive(),
         }
     }
     fn receive_reusing(&mut self, frame: &mut Vec<u8>) -> Result<bool, LinkError> {
@@ -691,14 +971,19 @@ impl Link for Adapter {
             Self::Atl1c(device) => device.receive_reusing(frame),
             Self::Realtek(device) => device.receive_reusing(frame),
             Self::Usb(device) => device.receive_reusing(frame),
+            Self::Absent(device) => device.receive_reusing(frame),
             Self::UsbVendor(device) => device.receive_reusing(frame),
+            Self::UsbIphone(device) => device.receive_reusing(frame),
             Self::Tg3(device) => device.receive_reusing(frame),
             Self::Aqtion(device) => device.receive_reusing(frame),
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.receive_reusing(frame),
             Self::MediatekWifi(device) => device.receive_reusing(frame),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.receive_reusing(frame),
             Self::RealtekWifi(device) => device.receive_reusing(frame),
             Self::Rtw89Wifi(device) => device.receive_reusing(frame),
+            Self::BroadcomWifi(device) => device.receive_reusing(frame),
         }
     }
 }
@@ -786,7 +1071,11 @@ pub fn plan(
         None => false,
     };
     if let Some(kind) = native::Kind::of_identity(function) {
-        return Cow::Borrowed(kind.driver());
+        return Cow::Borrowed(match kind {
+            native::Kind::MediatekWifi => native::mediatek_wifi_driver(function),
+            native::Kind::Rtw89Wifi => native::rtw89_wifi_driver(function),
+            kind => kind.driver(),
+        });
     }
     let driver = if virtio::matches_identity(function) {
         "virtio-blk"
@@ -890,6 +1179,9 @@ fn unsupported(class: [u8; 3]) -> Option<&'static str> {
         [0x02, ..] => Some("network controller whose ID no driver here takes"),
         // Admitted identities attach through the mount's native services.
         [0x04, 0x03, _] => Some("HD Audio controller outside the supported identities"),
+        // Intel's listed HD Audio controllers in a DSP class run as plain HD
+        // Audio (`hda::pci::DSP_CLASSES`); any other DSP has no driver here.
+        [0x04, 0x01, _] => Some("audio DSP outside the HD Audio identities run without their DSP"),
         // EHCI attaches through the mount's native services.
         [0x0c, 0x03, 0x20] => None,
         [0x0c, 0x03, _] => {
@@ -1115,6 +1407,9 @@ pub struct Devices {
     pub platform_unsupported: Vec<(String, &'static str)>,
     /// ECAM windows that were not mapped, and so not scanned.
     pub unmapped: Vec<EcamWindow>,
+    /// The Intel VMD hosts behind which a disk may lie that did not start:
+    /// the host itself failed, or an NVMe controller behind it.
+    pub vmd_refused: Vec<Address>,
     /// Whether the mount supplied [`NativeServices`]. Drivers that attach
     /// through owned mappings, requester DMA domains or the ACPI namespace
     /// need them.
@@ -1139,12 +1434,12 @@ pub struct Devices {
 /// started by the firmware meet in a few seconds. A device that answers
 /// starts far inside this; one that stops answering is given up here even
 /// when a driver's per-step bounds would add up to more.
-pub const DEVICE_START_US: u64 = 30_000_000;
+pub const DEVICE_START_US: u64 = 20_000_000;
 
 /// Said when an xHCI controller died as its devices started and was reset
 /// and attached a second time.
 const XHCI_RESTARTED: &str = "xHCI: the controller stopped answering while its devices started; \
-                              Stela reset it and looked for its devices again";
+                              Stambha reset it and looked for its devices again";
 
 /// Said when the second attachment of an xHCI controller died as well.
 const XHCI_DIED_AGAIN: &str = "xHCI: the controller stopped answering again after its reset; \
@@ -1154,13 +1449,53 @@ const XHCI_DIED_AGAIN: &str = "xHCI: the controller stopped answering again afte
 const NO_WIFI_NETWORK: &str =
     "Wi-Fi adapter stays off: no network is chosen (press W at the boot menu to choose one)";
 
+/// Said when a MediaTek Wi-Fi function starts after the USB devices.
+const MEDIATEK_AFTER_USB: &str = "MediaTek Wi-Fi started after every USB controller's devices, \
+     so its chip's Bluetooth is found and loaded before the Wi-Fi claim resets the function";
+
 /// Said when an RTL8852CE's MAC was found powered on.
 const RTW89_WAS_ON: &str =
-    "RTL8852CE: its MAC was left powered on; Stela powered it off before taking the device over";
+    "RTL8852CE: its MAC was left powered on; Stambha powered it off before taking the device over";
 
 /// Said, with why, of an RTL8852CE whose Bus Master stayed set after its
 /// attach failed.
 const RTW89_BUS_MASTER: &str = "RTL8852CE: Bus Master could not be cleared after the failure";
+
+/// [`RTW89_WAS_ON`] of an RTL8852BE.
+const RTL8852BE_WAS_ON: &str =
+    "RTL8852BE: its MAC was left powered on; Stambha powered it off before taking the device over";
+
+/// [`RTW89_BUS_MASTER`] of an RTL8852BE.
+const RTL8852BE_BUS_MASTER: &str = "RTL8852BE: Bus Master could not be cleared after the failure";
+
+/// An RTL8852BE's failure ([`Error::Rtl8852be`]) without its driver's
+/// name: the rtw89 errors in the RTL8852BE's words, any other as it is.
+fn rtl8852be_words(error: &Error, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    use net::wifi::realtek::ax::Variant;
+    match error {
+        Error::Rtw89Wifi(error) => write!(f, "{}", error.named(Variant::Rtl8852B)),
+        Error::Rtw89Station(error) => write!(f, "{}", error.named(Variant::Rtl8852B)),
+        Error::Rtw89BusMaster(error) => write!(f, "{RTL8852BE_BUS_MASTER}: {error}"),
+        error => write!(f, "{}", plain(error)),
+    }
+}
+
+/// `error` as `variant`'s chip's: an RTL8852BE's is wrapped so the boot log
+/// names it ([`Error::Rtl8852be`]); the RTL8852CE's stays as it is.
+fn rtw89_error(error: Error, variant: net::wifi::realtek::ax::Variant) -> Error {
+    match variant {
+        net::wifi::realtek::ax::Variant::Rtl8852B => Error::Rtl8852be(Box::new(error)),
+        net::wifi::realtek::ax::Variant::Rtl8852C => error,
+    }
+}
+
+/// [`RTW89_WAS_ON`] of `variant`'s chip.
+fn rtw89_was_on(variant: net::wifi::realtek::ax::Variant) -> &'static str {
+    match variant {
+        net::wifi::realtek::ax::Variant::Rtl8852B => RTL8852BE_WAS_ON,
+        net::wifi::realtek::ax::Variant::Rtl8852C => RTW89_WAS_ON,
+    }
+}
 
 /// Record an RTL8852CE whose station runs (M3 spec S16.2): it joins the
 /// links as a Wi-Fi adapter, its running firmware is reported, and its
@@ -1174,40 +1509,80 @@ fn wifi_quiesced(devices: &mut Devices, address: Address, quiesced: native::wifi
         .push((address, Warning::Text(alloc::format!("{quiesced}"))));
 }
 
-fn rtw89_started(devices: &mut Devices, address: Address, up: native::Rtw89Up) {
+fn rtw89_started(
+    devices: &mut Devices,
+    address: Address,
+    up: native::Rtw89Up,
+    variant: net::wifi::realtek::ax::Variant,
+) {
     let native::Rtw89Up {
         station,
         running,
         was_on,
         kept,
     } = up;
-    rtw89_reported(devices, address, was_on, &running);
+    rtw89_reported_as(devices, address, was_on, &running, variant);
     devices.nics.push(Adapter::Rtw89Wifi(Box::new(station)));
     devices.owners.push(kept);
 }
 
 /// The warnings of an RTL8852CE whose station runs: whether its MAC had
 /// been left on and was powered off first, then what its firmware runs.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the RTL8852CE's words, for its tests")
+)]
 fn rtw89_reported(
     devices: &mut Devices,
     address: Address,
     was_on: bool,
     running: &net::wifi::realtek::ax::Running,
 ) {
+    rtw89_reported_as(
+        devices,
+        address,
+        was_on,
+        running,
+        net::wifi::realtek::ax::Variant::Rtl8852C,
+    );
+}
+
+/// [`rtw89_reported`] of `variant`'s chip, which its lines name.
+fn rtw89_reported_as(
+    devices: &mut Devices,
+    address: Address,
+    was_on: bool,
+    running: &net::wifi::realtek::ax::Running,
+    variant: net::wifi::realtek::ax::Variant,
+) {
     if was_on {
         devices
             .warnings
-            .push((address, Warning::Message(RTW89_WAS_ON)));
+            .push((address, Warning::Message(rtw89_was_on(variant))));
     }
-    devices.warnings.push((address, rtw89_running(running)));
+    devices
+        .warnings
+        .push((address, rtw89_running_as(running, variant)));
 }
 
 /// What an RTL8852CE's firmware runs, as its warning says it: the chip's
 /// MAC address as the engine prints an adapter's (`masked::Mac`, its
 /// vendor half and last byte), and so any other in the text
 /// (`masked::mask_line`).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the RTL8852CE's words, for its tests")
+)]
 fn rtw89_running(running: &net::wifi::realtek::ax::Running) -> Warning {
-    let text = alloc::format!("{running}");
+    rtw89_running_as(running, net::wifi::realtek::ax::Variant::Rtl8852C)
+}
+
+/// [`rtw89_running`] of `variant`'s chip, which it names.
+fn rtw89_running_as(
+    running: &net::wifi::realtek::ax::Running,
+    variant: net::wifi::realtek::ax::Variant,
+) -> Warning {
+    let text = alloc::format!("{}", running.named(variant));
     Warning::Text(stela_contracts::masked::mask_line(&text).into_owned())
 }
 
@@ -1215,17 +1590,39 @@ fn rtw89_running(running: &net::wifi::realtek::ax::Running) -> Warning {
 /// left on and was powered off, as on success, then the failure, then
 /// whether its Bus Master could not be cleared again. Whatever it claimed
 /// stays kept.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the RTL8852CE's words, for its tests")
+)]
 fn rtw89_failed(devices: &mut Devices, address: Address, down: native::Rtw89Down) {
+    rtw89_failed_as(
+        devices,
+        address,
+        down,
+        net::wifi::realtek::ax::Variant::Rtl8852C,
+    );
+}
+
+/// [`rtw89_failed`] of `variant`'s chip, which its lines name.
+fn rtw89_failed_as(
+    devices: &mut Devices,
+    address: Address,
+    down: native::Rtw89Down,
+    variant: net::wifi::realtek::ax::Variant,
+) {
     if down.was_on {
         devices
             .warnings
-            .push((address, Warning::Message(RTW89_WAS_ON)));
+            .push((address, Warning::Message(rtw89_was_on(variant))));
     }
-    devices.failures.push((address, down.error));
+    devices
+        .failures
+        .push((address, rtw89_error(down.error, variant)));
     if let Some(error) = down.bus_master {
+        let error = Error::Rtw89BusMaster(Box::new(error));
         devices
             .failures
-            .push((address, Error::Rtw89BusMaster(Box::new(error))));
+            .push((address, rtw89_error(error, variant)));
     }
     devices.owners.extend(down.kept);
 }
@@ -1374,11 +1771,14 @@ impl Devices {
             // device.
             Error::Realtek(_) | Error::Tg3(_) | Error::Aqtion(_) | Error::Pch(_) => "network",
             Error::IntelWifi(_)
+            | Error::IntelWifi7000(_)
             | Error::MediatekWifi(_)
             | Error::RealtekWifi(_)
             | Error::Rtw89Wifi(_)
             | Error::Rtw89Station(_)
             | Error::Rtw89BusMaster(_)
+            | Error::Rtl8852be(_)
+            | Error::BroadcomWifi(_)
             | Error::WifiClaim(..)
             | Error::WifiBusMaster(..) => "Wi-Fi",
             Error::IntelBluetooth(_) | Error::Bcm4377(_) => "Bluetooth",
@@ -1427,6 +1827,8 @@ impl Devices {
             self.bluetooth.push(device);
         }
         self.nics.extend(found.links.into_iter().map(Adapter::Usb));
+        self.nics
+            .extend(found.iphone_links.into_iter().map(Adapter::UsbIphone));
         self.usb_vendor_warnings
             .extend(found.vendor_links.iter().filter_map(|link| {
                 let error = link.firmware_skipped.clone()?;
@@ -1458,6 +1860,22 @@ impl Devices {
         self.usb_failures.extend(settled.failures);
     }
 
+    /// The MediaTek Wi-Fi functions whose chip refused the driver before
+    /// and after its WLAN subsystem resets
+    /// (`mediatek::attach::OWNERSHIP_REFUSAL`).
+    pub fn wifi_ownership_refused(&self) -> impl Iterator<Item = Address> + '_ {
+        use net::wifi::mediatek::{attach::AttachError, bootstrap, control};
+        self.failures.iter().filter_map(|(address, error)| {
+            matches!(
+                error,
+                Error::MediatekWifi(AttachError::Bootstrap(bootstrap::Error::Control(
+                    control::Error::DriverOwnRefused { .. }
+                )))
+            )
+            .then_some(*address)
+        })
+    }
+
     /// Failures from attempted native vendor initialization, USB and PCIe,
     /// and USB controllers no vendor setup here takes, each named once: no
     /// consumer runs them, so they stay off.
@@ -1483,6 +1901,22 @@ impl Devices {
             Some((hci.location.as_str(), error))
         });
         usb.chain(pcie)
+    }
+
+    /// What the setup of each Intel legacy ROM controller did
+    /// (`--intel-bluetooth-rom`), for the log.
+    pub fn bluetooth_rom_setups(&self) -> impl Iterator<Item = (&str, String)> {
+        self.bluetooth.iter().filter_map(|device| {
+            let Ok(usb::bluetooth::InitializationReport::Intel(report)) =
+                device.initialization()?
+            else {
+                return None;
+            };
+            Some((
+                device.binding().device().location.as_str(),
+                report.rom_line()?,
+            ))
+        })
     }
 
     /// One plain line for each network adapter the drivers found and did
@@ -1602,6 +2036,8 @@ fn plain(error: &Error) -> impl fmt::Display + '_ {
                 Error::Rtw89Wifi(error) => error.fmt(f),
                 Error::Rtw89Station(error) => error.fmt(f),
                 Error::Rtw89BusMaster(error) => write!(f, "{RTW89_BUS_MASTER}: {error}"),
+                Error::Rtl8852be(error) => rtl8852be_words(error, f),
+                Error::BroadcomWifi(error) => error.fmt(f),
                 error => error.fmt(f),
             }
         }
@@ -1664,7 +2100,6 @@ struct WifiInputs<'a> {
 unsafe fn intel_wifi(
     services: &dyn NativeServices,
     address: Address,
-    device: u16,
     completion: Option<crate::bus::irq::MsiMessage>,
     wifi: &WifiInputs<'_>,
     regulatory: &Option<
@@ -1697,7 +2132,6 @@ unsafe fn intel_wifi(
                 companion,
                 firmware,
                 observations,
-                net::wifi::intel::identity::cnvi_bring_up(device),
             )
         };
         let inputs = net::wifi::intel::link::Inputs {
@@ -1721,7 +2155,6 @@ unsafe fn intel_wifi(
         let _ = (
             services,
             address,
-            device,
             completion,
             clock,
             observations,
@@ -1732,6 +2165,57 @@ unsafe fn intel_wifi(
         );
         Err((Error::IntelWifi(AttachError::NoNamespace), None))
     }
+}
+
+/// Attach the Wireless-AC 3165 `device` at `address` for `wifi.network`,
+/// once the regulatory database loaded.
+///
+/// # Safety
+/// As for [`intel_wifi`].
+#[cfg(feature = "native-acpi")]
+#[allow(
+    clippy::result_large_err,
+    reason = "a failed attach hands back the owners that must outlive the device"
+)]
+unsafe fn intel_wifi_7000(
+    services: &dyn NativeServices,
+    address: Address,
+    device: u16,
+    wifi: &WifiInputs<'_>,
+    regulatory: &Option<
+        Result<
+            crate::net::wifi::regulatory::database::Database,
+            crate::net::wifi::regulatory::database::LoadError,
+        >,
+    >,
+) -> Result<
+    (
+        native::Located<native::IntelWifi7000>,
+        net::wifi::intel::gen1::radio::Found,
+        native::wifi_claim::Quiesced,
+    ),
+    native::Failure,
+> {
+    use net::wifi::intel::gen1::attach::{AttachError, Inputs};
+    let Some(Ok(database)) = regulatory else {
+        return Err((
+            Error::IntelWifi7000(AttachError::NoRegulatoryDatabase),
+            None,
+        ));
+    };
+    let inputs = Inputs {
+        device,
+        firmware: wifi.firmware,
+        pages: services.pages(),
+        clock: wifi.clock,
+        database: database.clone(),
+        network: wifi.network.clone(),
+        entropy: services
+            .entropy()
+            .map_err(|error| (Error::Native(error), None))?,
+    };
+    // SAFETY: forwarded from the caller.
+    unsafe { native::intel_wifi_7000(services, address, inputs) }
 }
 
 /// Attach the MediaTek Wi-Fi function at `address` for `wifi.network`, its
@@ -1991,7 +2475,10 @@ pub unsafe fn probe_with_provider(
             dma,
             firmware,
             services,
-            wifi,
+            NetworkOptions {
+                wifi,
+                iphone_tethering: false,
+            },
             &mut Unobserved,
         )
     }
@@ -2010,6 +2497,13 @@ pub trait Observer {
     /// between two drivers' calls: whether its driver runs.
     fn starting(&mut self, _function: &crate::bus::pci::Identity) -> Start {
         Start::Run
+    }
+    /// Whether the guest's sound plays on the host (`--audio`): only then
+    /// does an HD Audio attach bind its controller and set up its codecs
+    /// (`native::hda::attach`); otherwise it stops what the firmware left
+    /// running and refuses, keeping the controller.
+    fn host_audio(&self) -> bool {
+        false
     }
 }
 
@@ -2058,7 +2552,20 @@ fn network_handoff(handoff: &Handoff) -> Handoff {
     }
 }
 
+/// The boot's network choices for probing: the Wi-Fi network a radio
+/// joins, and whether a trusted iPhone's tethering interface may bind.
+#[derive(Clone, Copy, Default)]
+pub struct NetworkOptions<'a> {
+    /// The network a Wi-Fi adapter joins; `None` leaves Wi-Fi down.
+    pub wifi: Option<&'a Network>,
+    /// Bind a trusted iPhone's tethering interface: every boot does unless
+    /// `--no-iphone-tethering`.
+    pub iphone_tethering: bool,
+}
+
 /// [`probe_with_provider`], with `observer` told of each start.
+/// `network` names the Wi-Fi network to join and whether a trusted iPhone's
+/// tethering interface may bind (off with `--no-iphone-tethering`).
 ///
 /// # Safety
 /// As for [`probe_with_provider`]; `observer` drives no device the probe
@@ -2070,16 +2577,19 @@ pub unsafe fn probe_observed(
     dma: &mut dyn DmaAllocator,
     firmware: &'static dyn crate::firmware::Provider,
     services: Option<&dyn NativeServices>,
-    wifi: Option<&Network>,
+    network: NetworkOptions<'_>,
     observer: &mut dyn Observer,
 ) -> Devices {
     let network_handoff = network_handoff(handoff);
+    let host_audio = observer.host_audio();
+    let wifi = network.wifi;
+    let iphone_tethering = network.iphone_tethering;
     let mut devices = Devices {
         bluetooth_platform: captures.bluetooth,
         native_services: services.is_some(),
         ..Devices::default()
     };
-    let wifi_inputs = wifi.map(|network| WifiInputs {
+    let wifi_inputs = network.wifi.map(|network| WifiInputs {
         clock: handoff.clock,
         observations: captures.wifi,
         firmware,
@@ -2088,6 +2598,9 @@ pub unsafe fn probe_observed(
     // Broadcom PCIe Bluetooth functions, attached once the scan has found
     // every bridge of their segment.
     let mut broadcom_bluetooth = Vec::new();
+    // MediaTek Wi-Fi functions, attached once every xHCI controller's
+    // devices are enumerated (below, after `xhci_started`).
+    let mut mediatek_wifi = Vec::new();
     let legacy_pci_writes = services.is_none_or(NativeServices::legacy_pci_writes);
     let mut ehci_hosts = Vec::new();
     let mut usb_handoff_failures = Vec::new();
@@ -2137,6 +2650,7 @@ pub unsafe fn probe_observed(
                 + ehci_hosts.len()
                 + usb_handoff_failures.len()
                 + broadcom_bluetooth.len()
+                + mediatek_wifi.len()
                 + usb4_hosts.len()
         }};
     }
@@ -2314,6 +2828,8 @@ pub unsafe fn probe_observed(
                     // Attached once the scan has found every bridge of the
                     // segment.
                     native::Kind::Bcm4377 => broadcom_bluetooth.push(address),
+                    // Attached once the xHCI controllers' devices are.
+                    native::Kind::MediatekWifi => mediatek_wifi.push(function),
                     native::Kind::Usb4 => {
                         if !software_usb4.contains(&address) {
                             usb4_hosts.push(address);
@@ -2332,6 +2848,7 @@ pub unsafe fn probe_observed(
                                 minimum: &minimum_result,
                                 wifi: wifi_inputs.as_ref(),
                                 bridges: &bridges,
+                                host_audio,
                             },
                             &mut devices,
                         )
@@ -2369,6 +2886,11 @@ pub unsafe fn probe_observed(
                     start.quiesce(&mut function);
                 }
                 attached.map(|attached| {
+                    if let Some(silence) = attached.silence {
+                        devices
+                            .warnings
+                            .push((address, Warning::NvmeSilence(Box::new(silence))));
+                    }
                     if !attached.quirks.is_empty() {
                         devices
                             .warnings
@@ -2405,6 +2927,11 @@ pub unsafe fn probe_observed(
                         Ok(started) => {
                             claimed.started();
                             drop(start);
+                            let started = if iphone_tethering {
+                                started.with_iphone_tethering()
+                            } else {
+                                started
+                            };
                             xhci_started.push((function, minimum, started));
                         }
                         Err(error) => {
@@ -2414,21 +2941,17 @@ pub unsafe fn probe_observed(
                     }
                     continue;
                 }
-                let attached = xhci::attach_with_provider(
-                    &mut function,
+                let inputs = XhciInputs {
                     handoff,
-                    dma,
                     firmware,
-                    minimum.clone(),
-                );
+                    minimum: &minimum,
+                    iphone_tethering,
+                };
+                let attached = attach_xhci(&mut function, &inputs, dma);
                 absorb_xhci(
                     attached,
                     &mut function,
-                    &XhciInputs {
-                        handoff,
-                        firmware,
-                        minimum: &minimum,
-                    },
+                    &inputs,
                     dma,
                     &mut start,
                     &mut devices,
@@ -2451,6 +2974,17 @@ pub unsafe fn probe_observed(
                 if attached.is_err() {
                     start.quiesce(&mut function);
                 }
+                if let Ok(device) = &attached
+                    && let Some(error) = &device.link_power_failed
+                {
+                    devices.warnings.push((
+                        address,
+                        Warning::Text(alloc::format!(
+                            "igc: the PCIe link's power saving could not be turned off \
+                             ({error}); started with it as it is, as Linux does"
+                        )),
+                    ));
+                }
                 attach_link!(attached, Adapter::Igc);
             } else if net::e1000e::matches(&function) {
                 let minimum = minimum_for_function!().clone();
@@ -2460,6 +2994,17 @@ pub unsafe fn probe_observed(
                     unsafe { E1000e::new(&mut function, &network_handoff, dma, minimum.clone()) };
                 if attached.is_err() {
                     start.quiesce(&mut function);
+                }
+                if let Ok(device) = &attached
+                    && let Some(error) = &device.link_power_failed
+                {
+                    devices.warnings.push((
+                        address,
+                        Warning::Text(alloc::format!(
+                            "e1000e: the PCIe link's power saving could not be turned off \
+                             ({error}); started with it as it is, as Linux does"
+                        )),
+                    ));
                 }
                 attach_link!(attached, Adapter::E1000e);
             } else if pch::matches(&function) {
@@ -2494,7 +3039,7 @@ pub unsafe fn probe_observed(
                         address,
                         Warning::Message(
                             "e1000e: the PHY did not leave its low-power state when asked; \
-                             Stela went on to its PHY checks, as Linux does",
+                             Stambha went on to its PHY checks, as Linux does",
                         ),
                     ));
                 }
@@ -2602,6 +3147,7 @@ pub unsafe fn probe_observed(
                 })
             } else if sdhci::matches(&function) {
                 let minimum = minimum_for_function!().clone();
+                let sd_class = function.class;
                 let attached = match sdhci::attach(function, handoff, dma, minimum.clone()) {
                     Ok(attached) => attached,
                     Err(failure) => {
@@ -2618,6 +3164,12 @@ pub unsafe fn probe_observed(
                     }
                     for slot in attached.failed_slots {
                         devices.owners.push(Box::new(slot));
+                    }
+                    // Said once: an eMMC built into an Intel chipset reads
+                    // as an empty slot, so its disk went missing with no
+                    // line at all (a Pixelbook Go, 8086:9d2b).
+                    if attached.cards.is_empty() && attached.failures.is_empty() {
+                        devices.unsupported.push((address, sd_class, EMPTY_SD_SLOT));
                     }
                     devices.sd_hosts.extend(attached.hosts);
                     devices.device_failures.extend(
@@ -2704,11 +3256,60 @@ pub unsafe fn probe_observed(
                 handoff,
                 firmware,
                 minimum: &minimum,
+                iphone_tethering,
             },
             dma,
             &mut start,
             &mut devices,
         );
+    }
+    // A MediaTek MT7921, MT7922 or MT7925 is a combo chip whose Bluetooth
+    // is a USB device. Its Wi-Fi claim resets the function and asks for its
+    // ownership, and its bring-up resets the WLAN subsystem; a Bluetooth
+    // enumerated after that never answered: on MiniSkoot32's RZ616
+    // (2026-12-16 to 12-17) its port failed Address Device or GET_DESCRIPTOR
+    // at each of the eight boots whose Wi-Fi start came first, and its
+    // firmware loaded at both whose USB came first, as on every other
+    // MediaTek PC's log, whose USB came first. Linux resets the WLAN
+    // subsystem at probe too, but never the function's bus, which the claim
+    // does. So the Wi-Fi starts after every
+    // xHCI controller's devices, its Bluetooth's firmware load among them.
+    for function in mediatek_wifi {
+        let address = function.address;
+        let Some(services) = services else {
+            devices
+                .failures
+                .push((address, Error::Native(ServiceError::Unavailable)));
+            continue;
+        };
+        crate::working(&alloc::format!("PCI {address}"));
+        // Named again, so a start that never ends is this function's.
+        if let Start::Skip(why) = observer.starting(&function.identity()) {
+            devices.unsupported.push((address, function.class, why));
+            continue;
+        }
+        devices
+            .warnings
+            .push((address, Warning::Message(MEDIATEK_AFTER_USB)));
+        let _start = DeviceStart::begin(address, handoff.clock, &mut abandoned);
+        // SAFETY: as in the scan: the caller grants `services`' contract,
+        // and nothing else claimed `function` since the scan set it aside.
+        unsafe {
+            attach_native(
+                native::Kind::MediatekWifi,
+                function,
+                services,
+                &NativeInputs {
+                    handoff,
+                    firmware,
+                    minimum: &minimum_result,
+                    wifi: wifi_inputs.as_ref(),
+                    bridges: &bridges,
+                    host_audio,
+                },
+                &mut devices,
+            )
+        };
     }
     devices.abandoned = abandoned;
     let companions_released = pci_scan_complete
@@ -2798,6 +3399,30 @@ struct XhciInputs<'a> {
     handoff: &'a Handoff,
     firmware: &'static dyn crate::firmware::Provider,
     minimum: &'a Rc<dyn crate::bus::pci::power::Timer>,
+    iphone_tethering: bool,
+}
+
+/// Attach an xHCI controller with the boot's iPhone tethering policy: the
+/// phone's tethering interface binds unless the boot line turned it off
+/// (`--no-iphone-tethering`).
+fn attach_xhci(
+    function: &mut Function,
+    inputs: &XhciInputs<'_>,
+    dma: &mut dyn DmaAllocator,
+) -> Result<xhci::Found, BlockError> {
+    let started = xhci::begin_with_provider(
+        function,
+        inputs.handoff,
+        dma,
+        inputs.firmware,
+        inputs.minimum.clone(),
+    )?;
+    let started = if inputs.iphone_tethering {
+        started.with_iphone_tethering()
+    } else {
+        started
+    };
+    Ok(started.finish(dma, inputs.firmware))
 }
 
 /// Record an xHCI controller's attachment. A controller that stopped
@@ -2827,13 +3452,7 @@ fn absorb_xhci(
             core::mem::forget(found);
         }
         start.renew(inputs.handoff.clock);
-        attached = xhci::attach_with_provider(
-            function,
-            inputs.handoff,
-            dma,
-            inputs.firmware,
-            inputs.minimum.clone(),
-        );
+        attached = attach_xhci(function, inputs, dma);
         if let Ok(found) = &attached
             && found.controller_died()
         {
@@ -2952,6 +3571,8 @@ struct NativeInputs<'a> {
     wifi: Option<&'a WifiInputs<'a>>,
     /// Each PCI bridge the scan has found so far, for ACPI companion lookups.
     bridges: &'a [native::Bridge],
+    /// [`Observer::host_audio`].
+    host_audio: bool,
 }
 
 /// Attach `function` through the native driver of `kind`, recording the
@@ -3024,9 +3645,16 @@ unsafe fn attach_native(
                 }
             };
             // SAFETY: as for tg3 below; only conventional
-            // controllers, which no firmware agent drives, match.
+            // controllers, which no firmware agent drives, match, and
+            // `services` prepares the requester under the mount's cold grant.
             match unsafe {
-                native::hda::attach(services, address, inputs.handoff.clock, minimum.clone())
+                native::hda::attach(
+                    services,
+                    address,
+                    inputs.handoff.clock,
+                    minimum.clone(),
+                    inputs.host_audio,
+                )
             } {
                 Ok(host) => devices.hda_hosts.push(host),
                 Err((error, kept)) => {
@@ -3043,13 +3671,38 @@ unsafe fn attach_native(
                     .push((address, function.class, NO_WIFI_NETWORK));
                 return;
             };
+            #[cfg(feature = "native-acpi")]
+            if net::wifi::intel::gen1::is(function.vendor, function.device) {
+                // SAFETY: as for tg3 below.
+                match unsafe {
+                    intel_wifi_7000(
+                        services,
+                        address,
+                        function.device,
+                        wifi,
+                        &devices.regulatory,
+                    )
+                } {
+                    Ok((link, found, quiesced)) => {
+                        wifi_quiesced(devices, address, quiesced);
+                        devices
+                            .warnings
+                            .push((address, Warning::Text(alloc::format!("{found}"))));
+                        devices.nics.push(Adapter::IntelWifi7000(Box::new(link)));
+                    }
+                    Err((error, kept)) => {
+                        devices.failures.push((address, error));
+                        devices.owners.extend(kept);
+                    }
+                }
+                return;
+            }
             // SAFETY: as for tg3 below; the companion is this
             // function's own.
             match unsafe {
                 intel_wifi(
                     services,
                     address,
-                    function.device,
                     inputs.handoff.completion,
                     wifi,
                     &devices.regulatory,
@@ -3097,6 +3750,21 @@ unsafe fn attach_native(
             } {
                 Ok((native::Located { location, link }, quiesced)) => {
                     wifi_quiesced(devices, address, quiesced);
+                    hand_back::keep(location.clone(), link.hand_back);
+                    if let Some(refusal) = link.own_refusal {
+                        devices.warnings.push((
+                            address,
+                            Warning::Text(alloc::format!(
+                                "MediaTek Wi-Fi refused the driver at first and gave way in round {} (refusing LPCTL {:#x}, CONN_ON_MISC {:#x}; as found LPCTL {:#x}, CONN_ON_MISC {:#x}; ASPM {})",
+                                refusal.rounds,
+                                refusal.lpctl,
+                                refusal.misc,
+                                refusal.found.lpctl,
+                                refusal.found.misc,
+                                if refusal.aspm { "on" } else { "off" },
+                            )),
+                        ));
+                    }
                     if link.firmware_domain_unused {
                         devices.warnings.push((
                                 address,
@@ -3154,10 +3822,50 @@ unsafe fn attach_native(
                     .push((address, function.class, NO_WIFI_NETWORK));
                 return;
             };
+            let variant = rtw89_variant(&function.identity());
             // SAFETY: as for tg3 below.
             match unsafe { rtw89_wifi(services, address, wifi, &devices.regulatory) } {
-                Ok(up) => rtw89_started(devices, address, up),
-                Err(down) => rtw89_failed(devices, address, down),
+                Ok(up) => rtw89_started(devices, address, up, variant),
+                Err(down) => rtw89_failed_as(devices, address, down, variant),
+            }
+            return;
+        }
+        native::Kind::BroadcomWifi => {
+            let Some(wifi) = inputs.wifi else {
+                devices
+                    .unsupported
+                    .push((address, function.class, NO_WIFI_NETWORK));
+                return;
+            };
+            let entropy = match services.entropy() {
+                Ok(entropy) => entropy,
+                Err(error) => {
+                    devices.failures.push((address, Error::Native(error)));
+                    return;
+                }
+            };
+            let station = native::broadcom_wifi::Inputs {
+                firmware: wifi.firmware,
+                pages: services.pages(),
+                clock: wifi.clock,
+                network: wifi.network.clone(),
+                entropy,
+            };
+            // SAFETY: as for tg3 below.
+            match unsafe { native::broadcom_wifi::attach(services, address, station) } {
+                Ok(up) => {
+                    wifi_quiesced(devices, address, up.quiesced);
+                    let report = stela_contracts::masked::mask_line(&up.report).into_owned();
+                    devices.warnings.push((address, Warning::Text(report)));
+                    devices
+                        .nics
+                        .push(Adapter::BroadcomWifi(Box::new(up.station)));
+                    devices.owners.push(up.kept);
+                }
+                Err((error, kept)) => {
+                    devices.failures.push((address, error));
+                    devices.owners.extend(kept);
+                }
             }
             return;
         }
@@ -3191,6 +3899,9 @@ unsafe fn attach_native(
                         let attached = match attached {
                             Ok(attached) => attached,
                             Err(error) => {
+                                if !devices.vmd_refused.contains(&address) {
+                                    devices.vmd_refused.push(address);
+                                }
                                 devices.device_failures.push((location, error));
                                 continue;
                             }
@@ -3218,6 +3929,7 @@ unsafe fn attach_native(
                     devices.owners.push(found.owner);
                 }
                 Err((error, kept)) => {
+                    devices.vmd_refused.push(address);
                     devices.failures.push((address, error));
                     devices.owners.extend(kept);
                 }
@@ -3710,7 +4422,7 @@ mod tests {
             },
         ));
         assert!(
-            devices.network_account()[0].ends_with("(its start took over 30 s and was given up)")
+            devices.network_account()[0].ends_with("(its start took over 20 s and was given up)")
         );
         // A failure that is the budget's own ending says it once.
         devices.failures[0].1 = Error::Device(BlockError::PciPower(
@@ -3718,7 +4430,7 @@ mod tests {
         ));
         assert_eq!(
             devices.network_account()[0],
-            "0000:03:00.0 10ec:8168 Ethernet: its start took over 30 s and was given up"
+            "0000:03:00.0 10ec:8168 Ethernet: its start took over 20 s and was given up"
         );
         // A started Broadcom PCIe Bluetooth function shares Wi-Fi's class
         // and is no network adapter.
@@ -4093,7 +4805,7 @@ mod tests {
                     &mut dma,
                     handoff_provider(&handoff),
                     Some(&services),
-                    None,
+                    NetworkOptions::default(),
                     &mut told,
                 )
             };
@@ -4193,7 +4905,7 @@ mod tests {
                 &mut dma,
                 handoff_provider(&handoff),
                 Some(&services),
-                None,
+                NetworkOptions::default(),
                 &mut observer,
             )
         };
@@ -4530,6 +5242,39 @@ mod tests {
         assert_eq!(unclaimed(&xhci, &displays), unsupported([0x0c, 0x03, 0x10]));
     }
 
+    /// Intel audio in a DSP class (dev64's 8086:51ca in 04/01/00, Rob's
+    /// 8086:02c8 in 04/03/80) is claimed and goes to the HD Audio driver, as
+    /// plain HD Audio; a DSP no profile here runs says why it is not driven.
+    #[test]
+    fn intel_audio_in_a_dsp_class_is_driven_as_hd_audio() {
+        let audio = |device, class| crate::bus::pci::Identity {
+            address: Address {
+                segment: 0,
+                bus: 0,
+                device: 0x1f,
+                function: 3,
+            },
+            vendor: 0x8086,
+            device,
+            class,
+        };
+        for (device, class) in [(0x51ca, [0x04, 0x01, 0x00]), (0x02c8, [0x04, 0x03, 0x80])] {
+            let function = audio(device, class);
+            assert!(claims_identity(&function), "{device:04x}");
+            assert_eq!(
+                native::Kind::of_identity(&function),
+                Some(native::Kind::Hda)
+            );
+        }
+        // Lunar Lake's audio has no conventional profile here.
+        let lunar = audio(0xa828, [0x04, 0x01, 0x00]);
+        assert!(!claims_identity(&lunar));
+        assert_eq!(
+            unclaimed(&lunar, &[]),
+            Some("audio DSP outside the HD Audio identities run without their DSP")
+        );
+    }
+
     #[test]
     fn wifi_without_regulatory_data_never_claims_the_adapter() {
         let services = services::tests::Refusing::default();
@@ -4562,7 +5307,6 @@ mod tests {
             intel_wifi(
                 &services,
                 address,
-                0x2723,
                 None,
                 &WifiInputs {
                     clock: handoff.clock,
@@ -4881,7 +5625,7 @@ mod tests {
         assert_eq!(
             warnings,
             [
-                "HOST WARNING pci=0000:03:00.0: RTL8852CE: its MAC was left powered on; Stela \
+                "HOST WARNING pci=0000:03:00.0: RTL8852CE: its MAC was left powered on; Stambha \
                  powered it off before taking the device over",
                 "HOST WARNING pci=0000:03:00.0: RTL8852CE firmware running: cut 2, firmware \
                  0.27.56.14, MAC 00:e0:4c:..:..:c0, secure boot off, MAC init done, LTR on, \
@@ -4939,7 +5683,7 @@ mod tests {
         assert_eq!(
             warnings,
             [
-                "HOST WARNING pci=0000:03:00.0: RTL8852CE: its MAC was left powered on; Stela \
+                "HOST WARNING pci=0000:03:00.0: RTL8852CE: its MAC was left powered on; Stambha \
               powered it off before taking the device over"
             ]
         );
@@ -5032,6 +5776,120 @@ mod tests {
             Warning::Text(String::from("x")),
             Warning::Text(String::from("x"))
         );
+    }
+
+    /// An RTL8852BE's lines name the RTL8852BE, word for word as the
+    /// RTL8852CE's otherwise: its running firmware, a MAC left on, its
+    /// failure and a Bus Master that stayed on. The RTL8852CE's read as
+    /// they did.
+    #[test]
+    fn an_rtl8852be_is_named_in_its_lines() {
+        use net::wifi::realtek::ax::{AttachError, Variant};
+        let running = net::wifi::realtek::ax::Running {
+            cut: 1,
+            firmware: (0, 29, 29, 7),
+            mac: [0x00, 0xe0, 0x4c, 0x88, 0x52, 0xb0],
+            secure_boot: false,
+            mac_init: true,
+            ltr: false,
+            bacam_reset_timed_out: false,
+            h2c: net::wifi::realtek::ax::H2cAck {
+                rec: true,
+                done: true,
+                other_c2h: 0,
+                unmatched_ack: 0,
+                skipped: 0,
+                log: None,
+            },
+            phy: None,
+            rfk: None,
+            rf18: None,
+            scan: None,
+        };
+        let wifi = identity(3, 0, 0x10ec, 0xb852, 0x02_80_00);
+        assert_eq!(rtw89_variant(&wifi), Variant::Rtl8852B);
+        assert_eq!(
+            rtw89_variant(&identity(3, 0, 0x10ec, 0xc852, 0x02_80_00)),
+            Variant::Rtl8852C
+        );
+        let mut devices = Devices {
+            network_functions: alloc::vec![wifi],
+            ..Devices::default()
+        };
+        rtw89_reported_as(
+            &mut devices,
+            wifi.address,
+            true,
+            &running,
+            Variant::Rtl8852B,
+        );
+        let down = native::Rtw89Down {
+            error: Error::Rtw89Station(AttachError::NoRegulatoryDatabase),
+            was_on: true,
+            kept: Some(Box::new(())),
+            bus_master: Some(Error::Native(ServiceError::Refused("model refusal"))),
+        };
+        rtw89_failed_as(&mut devices, wifi.address, down, Variant::Rtl8852B);
+        let warnings: Vec<String> = devices
+            .warnings
+            .iter()
+            .map(|(address, warning)| format!("HOST WARNING pci={address}: {warning}"))
+            .collect();
+        assert_eq!(
+            warnings,
+            [
+                "HOST WARNING pci=0000:03:00.0: RTL8852BE: its MAC was left powered on; Stambha \
+                 powered it off before taking the device over",
+                "HOST WARNING pci=0000:03:00.0: RTL8852BE firmware running: cut 1, firmware \
+                 0.29.29.7, MAC 00:e0:4c:..:..:b0, secure boot off, MAC init done, LTR off, H2C \
+                 OFLD_CFG acknowledged (receive and done)",
+                "HOST WARNING pci=0000:03:00.0: RTL8852BE: its MAC was left powered on; Stambha \
+                 powered it off before taking the device over",
+            ]
+        );
+        let failures: Vec<String> = devices
+            .failures
+            .iter()
+            .map(|(address, error)| {
+                format!(
+                    "HOST DEVICE FAILED pci={address} ({}) error={error}",
+                    devices.subsystem(*address, error)
+                )
+            })
+            .collect();
+        assert_eq!(
+            failures,
+            [
+                "HOST DEVICE FAILED pci=0000:03:00.0 (Wi-Fi) error=rtw89: RTL8852BE: no \
+                 regulatory database",
+                "HOST DEVICE FAILED pci=0000:03:00.0 (Wi-Fi) error=rtw89: RTL8852BE: Bus Master \
+                 could not be cleared after the failure: model refusal",
+            ]
+        );
+        assert_eq!(
+            format!("{}", plain(&devices.failures[0].1)),
+            "RTL8852BE: no regulatory database"
+        );
+        // A failure outside rtw89's own reads as it is.
+        assert_eq!(
+            format!(
+                "{}",
+                rtw89_error(Error::Native(ServiceError::Unavailable), Variant::Rtl8852B)
+            ),
+            format!("{}", Error::Native(ServiceError::Unavailable))
+        );
+        // The RTL8852CE's words are unchanged.
+        assert_eq!(
+            format!("{}", rtw89_running_as(&running, Variant::Rtl8852C)),
+            format!("{}", rtw89_running(&running))
+        );
+        assert!(matches!(
+            rtw89_error(
+                Error::Rtw89Station(AttachError::NoRegulatoryDatabase),
+                Variant::Rtl8852C
+            ),
+            Error::Rtw89Station(AttachError::NoRegulatoryDatabase)
+        ));
     }
 
     #[test]

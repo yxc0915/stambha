@@ -23,9 +23,20 @@
 //! of allocations a frame ahead of the GPU (Setup's Liquid Glass UI, which
 //! blurs full-screen RGBA16F targets) then waits for the frames it replaces
 //! rather than fails a WindowServer commit, which ends WindowServer. The
-//! share's and a test build's caps still refuse what they would not hold.
+//! share's and a test build's caps still refuse what they would not hold,
+//! as does the RAM a discrete GPU may take past its VRAM
+//! ([`share::spills`](crate::share::spills)).
 //! An allocation the wait saved leaves a note of its own
 //! ([`Device::note_saved`]).
+//!
+//! That wait holds the caller's processor and the service's turn, so it is
+//! short, and a GPU seconds behind outlasts it: an Ice Lake UHD with 38
+//! command buffers of Setup's UI in flight finished two in it, and
+//! WindowServer's texture was refused. A call the service can make again
+//! ([`CompileLock::memory_waits`]) therefore does not wait here: it is
+//! answered `Pending` and made again as command buffers finish, until those
+//! in flight at its first try are done
+//! ([`SharedService::set_memory_wait`](crate::metal::service::SharedService::set_memory_wait)).
 //!
 //! A test build may hold the device to a count of bytes
 //! ([`VRAM_CAP`](crate::metal::vulkan::physical::VRAM_CAP)), at which its
@@ -66,6 +77,9 @@ pub struct Reclaimed {
     pub chunks: u64,
     /// Released objects a bounded retirement had left undestroyed.
     pub released: u64,
+    /// Empty backing blocks returned to the driver. May overlap resource
+    /// bytes above, so never add this to the logical resource total.
+    pub blocks: u64,
     /// The command buffers that finished while the device waited for the
     /// work in flight, and the bytes their retirement freed: released
     /// objects they held back (upload chunks they carried count in
@@ -76,7 +90,11 @@ pub struct Reclaimed {
 
 impl Reclaimed {
     fn any(&self) -> bool {
-        self.recycled != 0 || self.chunks != 0 || self.released != 0 || self.retired_bytes != 0
+        self.recycled != 0
+            || self.chunks != 0
+            || self.released != 0
+            || self.blocks != 0
+            || self.retired_bytes != 0
     }
 
     fn and(self, more: Self) -> Self {
@@ -84,6 +102,7 @@ impl Reclaimed {
             recycled: self.recycled + more.recycled,
             chunks: self.chunks + more.chunks,
             released: self.released + more.released,
+            blocks: self.blocks.saturating_add(more.blocks),
             retired: self.retired + more.retired,
             retired_bytes: self.retired_bytes + more.retired_bytes,
         }
@@ -127,6 +146,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             / 3;
         self.reclaiming(
             bytes,
+            |backend| backend.image_growth(info, request),
             |backend| backend.create_image(info, request),
             || {
                 let [width, height, depth] = info.extent;
@@ -146,6 +166,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     ) -> Result<BufferAllocation> {
         self.reclaiming(
             info.size,
+            |backend| backend.buffer_growth(info, request),
             |backend| backend.create_buffer(info, request),
             || {
                 let place = if request.mapped { "mapped" } else { "device" };
@@ -163,6 +184,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     ) -> Result<Memory> {
         self.reclaiming(
             bytes,
+            |_| Ok(bytes),
             |backend| backend.allocate_memory(bytes, request, memory_types),
             || format!("heap memory of {bytes} bytes"),
         )
@@ -171,19 +193,20 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     fn reclaiming<T>(
         &mut self,
         bytes: u64,
+        growth: impl Fn(&mut B) -> Result<u64>,
         mut make: impl FnMut(&mut B) -> Result<T>,
         what: impl FnOnce() -> String,
     ) -> Result<T> {
-        let first = if self.over_cap() || self.share_refuses(bytes) {
-            Err(Error::OutOfMemory)
-        } else {
+        let first = if self.would_hold(bytes, &growth) {
             make(&mut self.backend)
+        } else {
+            Err(Error::OutOfMemory)
         };
         if !matches!(first, Err(Error::OutOfMemory)) || self.host_call_withdrawn() {
             return first;
         }
         let mut reclaimed = self.reclaim()?;
-        let mut made = if reclaimed.any() && self.would_hold(bytes) {
+        let mut made = if reclaimed.any() && self.would_hold(bytes, &growth) {
             make(&mut self.backend)
         } else {
             first
@@ -191,38 +214,108 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // Still short: what the work in flight holds back, once it is done.
         let mut saved = false;
         if matches!(made, Err(Error::OutOfMemory)) && !self.host_call_withdrawn() {
-            let retired = self.retire_in_flight();
+            let retired = match self.memory_waits() {
+                true => self.retire_in_flight(0),
+                false => self.retire_in_flight(RETIRE_WAIT_NS),
+            };
             if retired.retired != 0 {
                 let more = retired.and(self.reclaim()?);
                 reclaimed = reclaimed.and(more);
-                if more.any() && self.would_hold(bytes) {
+                if more.any() && self.would_hold(bytes, &growth) {
                     made = make(&mut self.backend);
                     saved = made.is_ok();
                 }
             }
         }
+        if matches!(made, Err(Error::OutOfMemory)) && self.defer_for_memory() {
+            return made;
+        }
         let what = what();
         match saved {
             true => self.note_saved(&what, reclaimed),
-            false => self.note_shortage(&what, reclaimed, made.is_ok()),
+            false => {
+                let outcome = match &made {
+                    Ok(_) => "succeeded",
+                    Err(Error::OutOfMemory) => "failed",
+                    // Left to a job outside the turn: the call runs again.
+                    Err(_) => "was left to the call's next run",
+                };
+                self.note_shortage(&what, reclaimed, outcome);
+            }
         }
         made
     }
 
-    /// Whether neither a test build's cap nor the share refuses an
-    /// allocation of `bytes`.
-    fn would_hold(&mut self, bytes: u64) -> bool {
-        !self.over_cap() && !self.share_refuses(bytes)
+    /// Whether neither a test build's cap, nor the share, nor the RAM a
+    /// discrete GPU may take past its VRAM refuses an allocation of `bytes`,
+    /// which adds what `growth` says to the backend's memory.
+    fn would_hold(&mut self, bytes: u64, growth: &impl Fn(&mut B) -> Result<u64>) -> bool {
+        !self.over_cap() && !self.share_refuses(bytes, growth) && !self.spill_refuses(bytes)
     }
 
-    /// Waits, at most [`RETIRE_WAIT_NS`], for the GPU to finish the work it
+    /// Whether an allocation of `bytes` would take more of this PC's RAM
+    /// past a discrete GPU's VRAM than the heap can give
+    /// ([`super::share::spills`]).
+    fn spill_refuses(&self, bytes: u64) -> bool {
+        self.spill.is_some_and(|free| {
+            let vram = self.capabilities.recommended_max_working_set_size;
+            super::share::spills(self.own_bytes(), bytes, vram, free())
+        })
+    }
+
+    /// Whether the share is counted in what the backend holds of the
+    /// driver, and not estimated: on a PC short of memory
+    /// ([`super::share::Budget::refuses_exact`]).
+    fn counts_exactly(&self) -> bool {
+        self.share.is_some_and(|budget| budget.tight) && self.backend.memory_held().is_some()
+    }
+
+    /// The device's own bytes as the share's budget counts them.
+    fn share_bytes(&self) -> u64 {
+        match self.backend.memory_held() {
+            Some(held) if self.counts_exactly() => held,
+            _ => self.own_bytes(),
+        }
+    }
+
+    /// Whether the call served now is made again when memory is short.
+    fn memory_waits(&self) -> bool {
+        !self.shortage.retiring
+            && self
+                .host_calls
+                .as_ref()
+                .is_some_and(|lock| lock.memory_waits())
+    }
+
+    /// Has the call served now made again as the GPU finishes what it was
+    /// given, when it may be and the GPU has work. Nothing need be released
+    /// yet: the guest releases what a frame used once the frame completes.
+    fn defer_for_memory(&self) -> bool {
+        !self.lost
+            && !self.shortage.retiring
+            && !self.host_call_withdrawn()
+            && self.queue.retiring_serial(true).is_some()
+            && self
+                .host_calls
+                .as_ref()
+                .is_some_and(|lock| lock.defer_for_memory())
+    }
+
+    /// Whether the call served now is made again for want of memory: what
+    /// it would do without the memory is left to that run.
+    pub(super) fn deferred_for_memory(&self) -> bool {
+        self.host_calls.as_ref().is_some_and(|lock| lock.short())
+    }
+
+    /// Waits, at most `wait` nanoseconds, for the GPU to finish the work it
     /// was given whole, when that work holds back released objects or upload
     /// chunks ([`super::queue::Queue::retiring_serial`]), and retires what
     /// finished, a wait that timed out included: the command buffers retired
     /// and the bytes of released objects their retirement destroyed. Nothing
     /// when no such work runs, the device is lost or the wait fails, or
-    /// within an allocation the retirement itself made.
-    fn retire_in_flight(&mut self) -> Reclaimed {
+    /// within an allocation the retirement itself made. With no `wait`, only
+    /// retires what finished.
+    fn retire_in_flight(&mut self, wait: u64) -> Reclaimed {
         if self.lost || self.shortage.retiring {
             return Reclaimed::default();
         }
@@ -230,9 +323,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             return Reclaimed::default();
         };
         let (flights, allocated) = (self.queue.in_flight_count(), self.allocated);
-        if let Err(error) = self
-            .backend
-            .wait_semaphore(self.timeline, serial, RETIRE_WAIT_NS)
+        if wait != 0
+            && let Err(error) = self.backend.wait_semaphore(self.timeline, serial, wait)
         {
             if error == Error::DeviceLost {
                 self.mark_lost();
@@ -264,40 +356,96 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.allocated + self.recycled().bytes + self.upload_chunks().bytes
     }
 
-    /// Whether an integrated GPU's share of RAM would not hold an
-    /// allocation of `bytes` ([`super::share::refuses`]). The first asks
-    /// the share's state is the base the device's growth starts from.
-    fn share_refuses(&mut self, bytes: u64) -> bool {
-        let guest = self.guest_bytes();
-        let Some(budget) = &mut self.share else {
-            return false;
-        };
-        let Some(state) = (budget.probe)() else {
-            return false;
-        };
-        let base = *budget.base.get_or_insert(super::share::Base {
-            held: state.held,
-            guest,
-        });
-        super::share::refuses(state, base, guest, bytes)
+    /// [`Self::guest_bytes`] without the guest RAM the device imported,
+    /// whose pages are the guest's and not the driver's.
+    fn own_bytes(&self) -> u64 {
+        self.guest_bytes().saturating_sub(self.imported.bytes())
     }
 
-    /// The share's state for a note: Linux's pages of it and its size.
+    /// Whether an integrated GPU's share of RAM would not hold an
+    /// allocation of `bytes` ([`super::share::refuses`]), or, where it is
+    /// counted exactly, what `growth` says the allocation adds.
+    fn share_refuses(&mut self, bytes: u64, growth: &impl Fn(&mut B) -> Result<u64>) -> bool {
+        let own = self.share_bytes();
+        if self.counts_exactly() {
+            // What the driver cannot say fails in the allocation itself.
+            let more = growth(&mut self.backend).unwrap_or(bytes);
+            return self
+                .share
+                .as_mut()
+                .is_some_and(|budget| budget.refuses_exact(own, more));
+        }
+        self.share
+            .as_mut()
+            .is_some_and(|budget| budget.refuses(own, bytes))
+    }
+
+    /// Tells the share that submission `serial` went to the GPU.
+    pub(super) fn share_submitted(&mut self, serial: u64) {
+        let own = self.share_bytes();
+        if let Some(budget) = &mut self.share {
+            budget.submitted(serial, own);
+        }
+    }
+
+    /// Tells the share what the GPU completed.
+    pub(super) fn share_completed(&mut self) {
+        let (own, completed) = (self.share_bytes(), self.completed);
+        if let Some(budget) = &mut self.share {
+            budget.completed(completed, own);
+        }
+    }
+
+    /// The share's state for a note: Linux's pages of it and its size, and
+    /// the guest RAM the device imported, which takes none of it.
     fn share_note(&self) -> String {
         match self.share.and_then(|budget| (budget.probe)()) {
-            Some(state) => format!(
-                "; the GPU's share of RAM: Linux holds {}M of {}M",
-                state.held >> 20,
-                state.limit >> 20
-            ),
-            None => String::new(),
+            Some(state) => {
+                let mut text = format!(
+                    "; the GPU's share of RAM: Linux holds {}M of {}M",
+                    state.held >> 20,
+                    state.limit >> 20
+                );
+                // Of the device's holdings, what the share does not back.
+                if self.imported.bytes() != 0 {
+                    text.push_str(&format!(
+                        " beside {}M of macOS's own memory imported",
+                        self.imported.bytes() >> 20
+                    ));
+                }
+                text
+            }
+            None => match self.spill {
+                Some(free) => format!(
+                    "; past its VRAM the GPU may take {}M more of this PC's RAM",
+                    free() >> 20
+                ),
+                None => String::new(),
+            },
         }
+    }
+
+    /// Ties the device to what the heap can give past its VRAM of `vram`
+    /// bytes, as the platform's probe does a discrete GPU's.
+    #[cfg(test)]
+    pub(crate) fn spill_memory(&mut self, vram: u64, probe: super::share::SpillProbe) {
+        self.capabilities.recommended_max_working_set_size = vram;
+        self.spill = Some(probe);
     }
 
     /// Ties the device to a share with `probe`, as the platform's does.
     #[cfg(test)]
-    pub(super) fn share_memory(&mut self, probe: super::share::Probe) {
-        self.share = Some(super::share::Budget { probe, base: None });
+    pub(crate) fn share_memory(&mut self, probe: super::share::Probe) {
+        self.share = Some(super::share::Budget::new(probe));
+    }
+
+    /// [`Self::share_memory`] on a PC short of memory.
+    #[cfg(test)]
+    pub(crate) fn share_low_memory(&mut self, probe: super::share::Probe) {
+        self.share = Some(super::share::Budget {
+            tight: true,
+            ..super::share::Budget::new(probe)
+        });
     }
 
     /// Holds the device to `bytes`, as a test build's cap does.
@@ -333,10 +481,19 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.trim_recycled(0, 0)?;
         let chunks = self.drop_free_chunks();
         let released = self.destroy_released();
+        // A refusal at the share or past VRAM never gets to the backend's
+        // own empty-block retry. Let the probe see any pages returned,
+        // without presuming a driver free returned them synchronously.
+        let blocks = if (self.share.is_some() || self.spill.is_some()) && !self.lost {
+            self.backend.trim_spare_blocks()
+        } else {
+            0
+        };
         Ok(Reclaimed {
             recycled,
             chunks,
             released,
+            blocks,
             ..Reclaimed::default()
         })
     }
@@ -363,7 +520,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         bytes
     }
 
-    fn note_shortage(&mut self, what: &str, reclaimed: Reclaimed, made: bool) {
+    fn note_shortage(&mut self, what: &str, reclaimed: Reclaimed, made: &str) {
         self.shortage.count += 1;
         let count = self.shortage.count;
         if !count.is_power_of_two() || self.shortage.notes.len() >= NOTES {
@@ -377,14 +534,17 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 mib(reclaimed.retired_bytes)
             ),
         };
-        let outcome = match (reclaimed.any(), made) {
-            (false, _) => format!("it kept nothing to free{}", waited.trim_end_matches(',')),
-            (true, made) => format!(
-                "it freed recycled={}M chunks={}M released={}M{waited} and tried again, which {}",
+        let spares = match reclaimed.blocks {
+            0 => String::new(),
+            bytes => format!(" spare_blocks={}M", mib(bytes)),
+        };
+        let outcome = match reclaimed.any() {
+            false => format!("it kept nothing to free{}", waited.trim_end_matches(',')),
+            true => format!(
+                "it freed recycled={}M chunks={}M released={}M{spares}{waited} and tried again, which {made}",
                 mib(reclaimed.recycled),
                 mib(reclaimed.chunks),
                 mib(reclaimed.released),
-                if made { "succeeded" } else { "failed" }
             ),
         };
         let held = self.memory();
@@ -513,5 +673,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// The oldest note of the device's memory that no call has reported.
     pub fn take_memory_note(&mut self) -> Option<String> {
         self.shortage.notes.pop_front()
+    }
+
+    /// Queues a note of what the device found in a surface's memory, which
+    /// a later call reports as it reports the memory's notes.
+    pub(super) fn note_memory(&mut self, note: String) {
+        self.shortage.notes.push_back(note);
     }
 }

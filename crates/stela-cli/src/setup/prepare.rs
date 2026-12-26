@@ -65,11 +65,28 @@ pub(super) fn prepare_restore_bundles(
     Ok((product_version, build, prepared))
 }
 
+/// Refuse a build of a later release than every tested one, before anything
+/// is downloaded or erased for it.
+pub(super) fn supported_release(environment: &Environment<'_>, build: &str) -> Result<()> {
+    // A release past every tested build may be served an older display link
+    // version, which panics its display driver. 27.3's values are recovered
+    // ([`builds::RECOVERED`]) but it has not booted on Stambha, so it is
+    // refused in this release, as in 0.6.6 beta 1.
+    anyhow::ensure!(
+        !builds::later_train(environment.builds, build),
+        "macOS {build} is newer than this Stambha supports and would stop before it shows a \
+         picture; use macOS {} or older",
+        builds::DEFAULT.version
+    );
+    Ok(())
+}
+
 /// Refuse `ipsw`, of macOS `build`, unless setup supports that build.
 /// A macOS 27 build Stela was not tested with is admitted with a note.
 pub(super) fn supported(environment: &Environment<'_>, ipsw: &Path, build: &str) -> Result<()> {
     let entry = builds::find_in(environment.builds, build)
         .map_err(|error| anyhow::anyhow!("{}: {error}", ipsw.display()))?;
+    supported_release(environment, build)?;
     if entry.build != build {
         eprintln!(
             "Note: macOS {build} is not tested with Stambha yet; it is treated as {}",
@@ -321,18 +338,30 @@ pub(super) fn fetch_inputs(directory: &Path, build: &str, model: &str) -> Result
     );
     let path = directory.join(inputs_name(build, model));
     if path.is_file() {
-        let archive = zip::ZipArchive::new(fs::File::open(&path)?)
+        let mut archive = zip::ZipArchive::new(fs::File::open(&path)?)
             .with_context(|| format!("{} is not a complete archive", path.display()))?;
         ensure!(
             archive.comment() == restore::payload::INPUTS_COMMENT,
             "{} is not an archive of boot files; move it away",
             path.display()
         );
+        // An earlier version may have kept fewer members than this one reads.
+        let complete = crate::boot::restore_inputs_in(&mut archive, model).is_ok_and(|names| {
+            names
+                .iter()
+                .all(|name| archive.index_for_name(name).is_some())
+        });
+        if complete {
+            eprintln!(
+                "Using the boot files downloaded earlier: {}",
+                path.display()
+            );
+            return Ok(path);
+        }
         eprintln!(
-            "Using the boot files downloaded earlier: {}",
-            path.display()
+            "The boot files an earlier version downloaded are missing some this one needs; \
+             downloading them again"
         );
-        return Ok(path);
     }
     let images = restore::catalog()?;
     let image = restore::select(&images, Some(build), Some(model))?;

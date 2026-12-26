@@ -8,7 +8,7 @@
 use anyhow::Result;
 use stela_compiler::{GuestState, TargetCpu};
 use stela_engine::machine::{Host, Stop, system::Register};
-#[path = "support/store_host.rs"]
+#[path = "support/reims_store_host.rs"]
 mod store_host;
 use std::sync::atomic::{AtomicBool, Ordering};
 use store_host::{Mapping, machine, machine_pair_16k};

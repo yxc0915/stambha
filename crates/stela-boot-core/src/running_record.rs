@@ -21,7 +21,7 @@
 //! running, how long, and whether the step watchdog was on.
 //!
 //! The step is the last one the log holds. From the firmware's exit until
-//! Stela's own driver writes the stick again, lines wait in memory: a boot
+//! Stambha's own driver writes the stick again, lines wait in memory: a boot
 //! that ends there shows the step before the exit, and the line says that
 //! later lines were not kept.
 //!
@@ -50,7 +50,7 @@
 //! for that version, and faults at most once in each later version. Older
 //! versions, which want the word zero, read such a record as none.
 use alloc::{format, string::String};
-use stela_contracts::crc::crc32_ieee;
+use stela_contracts::{crc::crc32_ieee, log_names};
 
 /// The variable's name, under `stop_record::VENDOR`.
 pub const NAME: [u16; 13] = {
@@ -162,8 +162,16 @@ pub const fn store_takes(remaining: u64) -> bool {
 }
 
 /// What a boot's last lines hold when it ended by a stop, a restart or a
-/// power-off: one of these is in every such end.
-pub const ENDS: [&str; 6] = [
+/// power-off: one of these is in every such end. The lines after the
+/// program's name are this build's (`STAMBHA`) and an older build's
+/// (`STELA`, `stela_contracts::log_names`), whose boots a stick's log
+/// keeps too.
+pub const ENDS: [&str; 11] = [
+    "STAMBHA FATAL",
+    "STAMBHA PANIC",
+    "STAMBHA STOP",
+    "STAMBHA RESTART",
+    "STAMBHA POWER-OFF",
     "STELA FATAL",
     "STELA PANIC",
     "STELA STOP",
@@ -171,21 +179,74 @@ pub const ENDS: [&str; 6] = [
     "STELA POWER-OFF",
     "POWER powering off",
 ];
-/// The line that starts a boot in the log.
-const BOOT_MARKER: &str = "=== STELA BOOT ";
-/// The line Stela's own driver writes when it has the stick's log again.
+/// The line Stambha's own driver writes when it has the stick's log again.
 const LOG_RESUMED: &str = "through the USB driver";
 /// The most of the log's newest bytes the decision reads.
 pub const TAIL_BYTES: usize = 256 << 10;
 
-/// Whether `newest`, the log's newest bytes, answer the question: they
-/// hold an end's line or reach back to the start of the last boot, or are
-/// all the decision reads.
-pub fn enough(newest: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(newest);
-    newest.len() >= TAIL_BYTES
-        || text.contains(BOOT_MARKER)
-        || ENDS.iter().any(|end| text.contains(end))
+/// Whether `newest`, the log's newest bytes, answer the questions asked of
+/// them: they reach back to the start of boot `ran`, which the record
+/// names, past any later start that only showed the menu ([`last_run`]), or
+/// are all the decisions read.
+pub fn enough(newest: &[u8], ran: u64) -> bool {
+    newest.len() >= TAIL_BYTES || boot_marker(&String::from_utf8_lossy(newest), ran).is_some()
+}
+
+/// Where the marker line of boot `boot`, of either name, starts in `text`.
+fn boot_marker(text: &str, boot: u64) -> Option<usize> {
+    log_names::BOOT_MARKERS
+        .iter()
+        .filter_map(|marker| text.rfind(&format!("{marker}{boot} ===")))
+        .max()
+}
+
+/// The end of `text` that fits `most` bytes, cut between characters.
+pub fn newest_that_fits(text: &str, most: usize) -> &str {
+    let mut from = text.len().saturating_sub(most);
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    &text[from..]
+}
+
+/// The start of the line a boot whose record the firmware did not take
+/// writes in its place.
+pub const NOT_WRITTEN: &str = "BOOT RUNNING RECORD not written";
+
+/// The lines, in `newest`, of the last boot on this PC that reached the
+/// firmware's exit, which the record `running` names, at the start of boot
+/// `this_boot` of the log on partition `this_log`: the last start whose
+/// steps past the menu say anything. A start that only showed the menu, was
+/// switched off there or saved its log writes no record, so the record goes
+/// on naming the start before it, whose lines lie behind the menu's in the
+/// log (cjcdzsc2007's boot 6 behind his boot 7). `None` for another USB's
+/// record, where the lines read do not reach that boot, and where a boot
+/// after it reached the exit too but could not write its record
+/// ([`NOT_WRITTEN`]).
+pub fn last_run<'a>(
+    running: &Running,
+    this_boot: u64,
+    this_log: &[u8; 16],
+    newest: &'a str,
+) -> Option<&'a str> {
+    if running.log != *this_log || running.boot >= this_boot {
+        return None;
+    }
+    let Some(start) = boot_marker(newest, running.boot) else {
+        // The boot just before this one, longer than the lines read: they
+        // are all its own.
+        return (running.boot + 1 == this_boot && log_names::last_boot_marker(newest).is_none())
+            .then_some(newest);
+    };
+    let from = &newest[start..];
+    // The next boot's marker, past this one's own first character.
+    let end = log_names::BOOT_MARKERS
+        .iter()
+        .filter_map(|marker| from[1..].find(marker))
+        .min()
+        .map_or(from.len(), |at| at + 1);
+    let (lines, later) = from.split_at(end);
+    (!later.contains(NOT_WRITTEN)).then_some(lines)
 }
 
 /// How boot `this_boot` of the log on partition `this_log`, of `version`,
@@ -212,7 +273,7 @@ pub fn variable_service(
     let mut faulted = (running.flags & VARIABLE_FAULT != 0).then_some(running.flags >> TAG_SHIFT);
     if running.log == *this_log && running.boot.checked_add(1) == Some(this_boot) {
         let text = String::from_utf8_lossy(newest);
-        let lines = text.rfind(BOOT_MARKER).map_or(&text[..], |at| &text[at..]);
+        let lines = log_names::last_boot_marker(&text).map_or(&text[..], |at| &text[at..]);
         let said = |words: &[&str]| {
             lines.lines().any(|line| {
                 let line = stamped(line).1;
@@ -220,15 +281,13 @@ pub fn variable_service(
             })
         };
         let fault = lines.lines().any(|line| {
-            stamped(line)
-                .1
-                .strip_prefix("STELA FATAL ")
+            log_names::after_own(stamped(line).1, "FATAL ")
                 .is_some_and(|reason| reason.starts_with(crate::stop_record::FAULT_WORDS))
         });
         if fault {
-            // `=== STELA BOOT 12 === version=0.5.1 ...`
-            let tag = lines
-                .strip_prefix(BOOT_MARKER)
+            // `=== STAMBHA BOOT 12 === version=0.6.5 ...`, or an older
+            // build's `=== STELA BOOT 12 === version=0.5.1 ...`.
+            let tag = log_names::after_boot_marker(lines)
                 .and_then(|marker| marker.lines().next())
                 .and_then(|marker| {
                     marker
@@ -338,7 +397,7 @@ pub fn unfinished(
     }
     let text = String::from_utf8_lossy(newest);
     // The last boot's lines: all that was read where its start is older.
-    let (whole, lines) = match text.rfind(BOOT_MARKER) {
+    let (whole, lines) = match log_names::last_boot_marker(&text) {
         Some(at) => (true, &text[at..]),
         None => (false, &text[..]),
     };
@@ -729,6 +788,11 @@ mod tests {
             "[  900.000] STELA STOPPED code=0x7\n",
             "[  900.000] STELA RESTART code=0x5\n",
             "[  900.000] STELA POWER-OFF code=0x6\n",
+            "[  900.000] STAMBHA FATAL the GPU stopped answering\n",
+            "STAMBHA PANIC at src/main.rs\n",
+            "[  900.000] STAMBHA STOPPED code=0x7\n",
+            "[  900.000] STAMBHA RESTART code=0x5\n",
+            "[  900.000] STAMBHA POWER-OFF code=0x6\n",
             "[  900.000] POWER powering off through the firmware\n",
         ] {
             let ended = format!("{HUNG_AT_EXIT}{end}");
@@ -737,7 +801,7 @@ mod tests {
                 None,
                 "{end}"
             );
-            assert!(enough(end.as_bytes()), "{end}");
+            assert!(!enough(end.as_bytes(), 12), "{end}");
         }
         // An end in an earlier boot is not this boot's.
         let earlier = format!("[  900.000] STELA RESTART code=0x5\n{HUNG_AT_EXIT}");
@@ -746,8 +810,85 @@ mod tests {
         let long = "[ 7200.000] BEAT SHORT blocks=9\n[ 7210.000] BEAT SHORT blocks=10\n";
         let found = unfinished(&running(12), 13, &LOG, None, long.as_bytes()).unwrap();
         assert!(!found.unkept && found.stage.is_empty());
-        assert!(!enough(long.as_bytes()));
-        assert!(enough(HUNG_AT_EXIT.as_bytes()));
-        assert!(enough(&[b'x'; TAIL_BYTES]));
+        assert!(!enough(long.as_bytes(), 12));
+        assert!(enough(HUNG_AT_EXIT.as_bytes(), 12));
+        assert!(!enough(HUNG_AT_EXIT.as_bytes(), 1));
+        assert!(enough(&[b'x'; TAIL_BYTES], 12));
+    }
+
+    #[test]
+    fn the_lines_handed_to_the_engine_are_the_newest_whole_characters() {
+        assert_eq!(newest_that_fits("abc", 8), "abc");
+        assert_eq!(newest_that_fits("abc", 3), "abc");
+        assert_eq!(newest_that_fits("abc", 2), "bc");
+        // A replacement character is three bytes and never cut.
+        assert_eq!(newest_that_fits("a\u{fffd}b", 4), "\u{fffd}b");
+        assert_eq!(newest_that_fits("a\u{fffd}b", 3), "b");
+        assert_eq!(newest_that_fits("abc", 0), "");
+    }
+
+    /// cjcdzsc2007's boots 6 to 8: 6 hung, 7 was only the menu and wrote no
+    /// record, so at boot 8 the record still names 6.
+    #[test]
+    fn the_last_run_is_found_behind_starts_that_only_showed_the_menu() {
+        let menu = "=== STAMBHA BOOT 13 === version=0.6.7\n\
+                    [   11.758] STEP o Checking the internal SSD and NVRAM ms=1\n";
+        let ran = &HUNG_AT_EXIT[HUNG_AT_EXIT.find("===").unwrap()..];
+        // The boot just before this one, as ever.
+        assert_eq!(last_run(&running(12), 13, &LOG, HUNG_AT_EXIT), Some(ran));
+        // One menu, and two.
+        let one = format!("{HUNG_AT_EXIT}{menu}");
+        assert_eq!(last_run(&running(12), 14, &LOG, &one), Some(ran));
+        assert!(!enough(menu.as_bytes(), 12));
+        assert!(enough(one.as_bytes(), 12));
+        let two = format!("{one}{}", menu.replace("BOOT 13", "BOOT 14"));
+        assert_eq!(last_run(&running(12), 15, &LOG, &two), Some(ran));
+        // A later boot ran whose record the firmware refused.
+        let refused = format!("{one}[   20.000] {NOT_WRITTEN}: the store is full\n");
+        assert_eq!(last_run(&running(12), 14, &LOG, &refused), None);
+        // Another USB's record, a log begun anew, and lines that end before
+        // the boot the record names.
+        assert_eq!(last_run(&running(12), 14, &[9; 16], &one), None);
+        assert_eq!(last_run(&running(12), 12, &LOG, &one), None);
+        assert_eq!(last_run(&running(11), 14, &LOG, &one), None);
+        assert_eq!(last_run(&running(12), 14, &LOG, "[ 1.000] a line\n"), None);
+        // A boot just before this one that is longer than the lines read.
+        let long = "[ 7200.000] BEAT SHORT blocks=9\n";
+        assert_eq!(last_run(&running(12), 13, &LOG, long), Some(long));
+        // Boot 1 is not boot 12.
+        assert_eq!(last_run(&running(1), 13, &LOG, HUNG_AT_EXIT), None);
+    }
+
+    /// A boot of this build, after the rename, is read as one of an older
+    /// build is: its fault is found with its version's tag, and an end
+    /// before its marker is not its own; and an older build's boot after
+    /// one of this build's is read by its own marker.
+    #[test]
+    fn a_boot_under_either_name_is_read_alike() {
+        let renamed = FAULTED
+            .replace("=== STELA BOOT", "=== STAMBHA BOOT")
+            .replace("STELA FATAL", "STAMBHA FATAL")
+            .replace("0.5.1", "0.6.5");
+        assert_eq!(
+            variable_service(&running(12), 13, &LOG, renamed.as_bytes(), "0.6.5"),
+            (
+                VariableService::Avoided,
+                VARIABLE_FAULT | build_tag("0.6.5") << TAG_SHIFT
+            )
+        );
+        // An older build's end, then this build's boot that hung.
+        let hung = HUNG_AT_EXIT.replace("=== STELA BOOT", "=== STAMBHA BOOT");
+        assert!(enough(hung.as_bytes(), 12));
+        let mixed = format!("[  900.000] STELA RESTART code=0x5\n{hung}");
+        let found = unfinished(&running(12), 13, &LOG, None, mixed.as_bytes()).unwrap();
+        assert_eq!(found.stage, "Taking control of the other processors");
+        // This build's end, then an older build's boot that hung.
+        let mixed = format!("[  900.000] STAMBHA RESTART code=0x5\n{HUNG_AT_EXIT}");
+        assert!(unfinished(&running(12), 13, &LOG, None, mixed.as_bytes()).is_some());
+        let ended = format!("{hung}[  901.000] STAMBHA STOPPED code=0x7\n");
+        assert_eq!(
+            unfinished(&running(12), 13, &LOG, None, ended.as_bytes()),
+            None
+        );
     }
 }

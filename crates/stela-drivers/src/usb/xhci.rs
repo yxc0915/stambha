@@ -47,7 +47,7 @@
 //! Controller save/restore requires observed U3 roots and acknowledged CSS/CRS;
 //! reset-on-resume profiles require fresh lifecycle publication. Hub over-current
 //! recovery remains a separate topology operation.
-use super::{audio, bluetooth, cdc, ethernet, hid, storage, storage::settle};
+use super::{audio, bluetooth, cdc, ethernet, hid, iphone, storage, storage::settle};
 use crate::{
     Clock, Deadline, Handoff,
     block::BlockError,
@@ -81,7 +81,7 @@ mod lifecycle;
 mod lpm;
 mod memory;
 mod minimum;
-use access::Access;
+pub(in crate::usb) use access::Access;
 use minimum::Minimum;
 use stela_driver_base::stepped::block_on;
 #[cfg(test)]
@@ -319,6 +319,10 @@ const DEBOUNCE_TIMEOUT_US: u64 = 2_000_000;
 const CONNECT_SETTLE_US: u64 = 500_000;
 /// Linux `PORT_INIT_TRIES`: resets and enumerations a port gets.
 const PORT_INIT_TRIES: usize = 4;
+/// A device of a controller's start gets no further try once its tries took
+/// this long: the next, a port reset and a transfer's
+/// [`CONTROL_US`], still ends inside the start's budget.
+const PORT_START_US: u64 = 9_000_000;
 /// Linux `hub_port_init`: `msleep(10)` after SET_ADDRESS.
 const ADDRESS_RECOVERY_US: u64 = 10_000;
 
@@ -497,6 +501,11 @@ pub struct Controller {
     /// ([`Started::without_mass_storage`]): its disks' interfaces are
     /// reported unused, never configured or sent a command.
     mass_storage_unused: bool,
+    /// Whether a trusted iPhone's tethering interface may bind
+    /// ([`Started::with_iphone_tethering`]): on for every boot unless the
+    /// line has `--no-iphone-tethering`; off, the phone's vendor interface
+    /// is reported unused.
+    iphone_tethering: bool,
     /// Transfer events that arrived while waiting for something else.
     pending: Vec<Event>,
     /// USBSTS once the controller reported a fatal error.
@@ -806,6 +815,7 @@ impl Controller {
             queued_resets: Vec::new(),
             after_boot: false,
             mass_storage_unused: false,
+            iphone_tethering: false,
             power: power::Ledger::new(slots.len()),
             slots,
             pending: Vec::new(),
@@ -1151,14 +1161,30 @@ impl Controller {
     /// Linux xhci_halt and xhci_hc_died: no further command or transfer.
     fn died(&mut self) {
         if self.death.is_none() {
-            let (command, phase, restarts) = self
+            let (command, phase, restarts, parameter) = self
                 .outstanding
                 .as_ref()
-                .map_or((0, "none", 0), command::Outstanding::state);
+                .map_or((0, "none", 0, 0), command::Outstanding::state);
+            // The command's slot: its output context and its root port.
+            let slot = self
+                .slots
+                .get(usize::try_from(command >> 24).unwrap_or(usize::MAX))
+                .and_then(Option::as_ref);
+            let output = slot.map_or(0, |slot| slot._output.device_address());
+            let port = slot.map_or(0, |slot| slot.attachment.root_port);
+            let portsc = match port {
+                0 => 0,
+                port => self.registers.read32(self.port_offset(port)),
+            };
             self.death = Some(Death {
                 command,
                 phase,
                 restarts,
+                parameter,
+                output,
+                context_bytes: self.context_bytes as u8,
+                port,
+                portsc,
                 usbcmd: self.registers.read32(self.operational + USBCMD),
                 usbsts: self.registers.read32(self.operational + USBSTS),
                 crcr: self.registers.read32(self.operational + CRCR),
@@ -1248,6 +1274,8 @@ pub struct Found {
     pub storage: Vec<storage::UsbStorage>,
     pub inputs: Vec<hid::UsbInput>,
     pub links: Vec<cdc::UsbNet>,
+    /// Apple iPhone tethering links, one per configured phone.
+    pub iphone_links: Vec<iphone::UsbIphone>,
     /// Raw physical HCI transports; vendor firmware initialization is unverified.
     pub bluetooth: Vec<bluetooth::UsbHci>,
     /// Pre-HCI upload evidence; never promoted to HCI without rebind.
@@ -1281,6 +1309,15 @@ pub struct Death {
     pub phase: &'static str,
     /// Times the stopped command ring was restarted for it.
     pub restarts: u8,
+    /// The command's parameter (an input context's address for Address
+    /// Device), its slot's output context, the controller's context size,
+    /// and the slot's root port with its PORTSC as the controller died;
+    /// zero for none.
+    pub parameter: u64,
+    pub output: u64,
+    pub context_bytes: u8,
+    pub port: u8,
+    pub portsc: u32,
     pub usbcmd: u32,
     pub usbsts: u32,
     /// CRCR's low half, of which only Command Ring Running reads back.
@@ -1292,7 +1329,8 @@ impl core::fmt::Display for Death {
         write!(
             f,
             "unanswered command type {} slot {} endpoint {} ({}, {} ring restarts), \
-             USBCMD {:#x} USBSTS {:#x} CRCR {:#x}",
+             USBCMD {:#x} USBSTS {:#x} CRCR {:#x}; parameter {:#x}, output context {:#x}, \
+             {}-byte contexts, root port {} PORTSC {:#010x}",
             self.command >> 10 & 0x3f,
             self.command >> 24,
             self.command >> 16 & 0x1f,
@@ -1300,7 +1338,12 @@ impl core::fmt::Display for Death {
             self.restarts,
             self.usbcmd,
             self.usbsts,
-            self.crcr
+            self.crcr,
+            self.parameter,
+            self.output,
+            self.context_bytes,
+            self.port,
+            self.portsc,
         )
     }
 }
@@ -1551,6 +1594,17 @@ impl Started {
     #[must_use]
     pub fn without_mass_storage(mut self) -> Self {
         self.controller.mass_storage_unused = true;
+        self
+    }
+
+    /// Allow a trusted iPhone's tethering interface to bind
+    /// (every boot unless `--no-iphone-tethering`): the phone must already trust this computer
+    /// and have Personal Hotspot on, and its link can then be the guest's
+    /// network. Without this the interface is reported unused
+    /// ([`bind::NO_IPHONE_TETHERING`]), never configured.
+    #[must_use]
+    pub fn with_iphone_tethering(mut self) -> Self {
+        self.controller.iphone_tethering = true;
         self
     }
 
@@ -1837,7 +1891,7 @@ mod tests {
                 model.abort_reply = reply;
                 model.seen.clear();
             }
-            let result = c.command(0, 0, EVALUATE_CONTEXT << 10 | 1 << 24);
+            let result = c.command(0x4_0000, 0, EVALUATE_CONTEXT << 10 | 1 << 24);
             model.borrow_mut().silence = None;
             result.map(|_| ())
         };
@@ -1876,6 +1930,21 @@ mod tests {
         assert!(alloc::format!("{death}").starts_with(&alloc::format!(
             "unanswered command type {EVALUATE_CONTEXT} slot 1 endpoint 0 (aborting, "
         )));
+        // With the command's input context, which the controller reads for
+        // it, and the context size.
+        assert_eq!(death.parameter, 0x4_0000);
+        let said = alloc::format!("{death}");
+        assert!(
+            said.contains("; parameter 0x40000, output context "),
+            "{said}"
+        );
+        assert!(
+            said.contains(&alloc::format!(
+                "{}-byte contexts, root port ",
+                c.context_bytes
+            )),
+            "{said}"
+        );
         assert!(c.command(0, 0, EVALUATE_CONTEXT << 10 | 1 << 24).is_err());
         assert_eq!(c.death, Some(death));
     }

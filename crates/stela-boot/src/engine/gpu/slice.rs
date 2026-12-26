@@ -209,6 +209,12 @@ pub(super) fn wait_point() -> bool {
     true
 }
 
+/// Whether another job than the one this processor runs a slice of waits
+/// between its slices.
+pub(super) fn others_wait() -> bool {
+    BETWEEN.load(Ordering::Relaxed) != 0
+}
+
 /// Whether a slice that waits here can give its processor back.
 pub(super) fn can_end() -> bool {
     may_end().is_some()
@@ -220,6 +226,23 @@ pub(super) fn in_job() -> bool {
         && SLOTS
             .get(host::processor() as usize)
             .is_some_and(|slot| slot.fiber.load(Ordering::Relaxed) != 0)
+}
+
+/// The compile stack of the job this processor runs a slice of now.
+pub(super) fn running_top() -> Option<u64> {
+    if !in_job() {
+        return None;
+    }
+    SLOTS
+        .get(host::processor() as usize)
+        .map(|slot| slot.top.load(Ordering::Relaxed))
+}
+
+/// The compile stack of the slice this processor ran last.
+pub(super) fn last_top() -> u64 {
+    SLOTS
+        .get(host::processor() as usize)
+        .map_or(0, |slot| slot.top.load(Ordering::Relaxed))
 }
 
 /// The C library's core for the job this processor runs a slice of.

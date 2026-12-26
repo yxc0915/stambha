@@ -269,6 +269,9 @@ acpi_status stela_acpi_start(const struct stela_acpi_services *input, u8 hardwar
     __atomic_store_n(&arbitration_ready, 0, __ATOMIC_RELEASE);
     core_started = 0;
     bound_skew = 0;
+    /* A new namespace's firmware has asked _OSI of nothing yet: ACPICA's
+     * initialization keeps what an earlier session's firmware asked. */
+    acpi_gbl_osi_data = 0;
     allocations = 0;
     retained_contexts = 0;
     namespace_guards = 0;
@@ -319,11 +322,36 @@ acpi_status stela_acpi_initialize_devices(void) {
     if (ACPI_SUCCESS(status) && !stela_acpi_namespace_valid()) return AE_SUPPORT;
     return status;
 }
+/* The latest Windows the firmware asked _OSI about (an ACPI_OSI_WIN_* value),
+ * which ACPICA keeps for Linux's acpi_osi_is_win8; 0 when it asked of none. */
+u8 stela_acpi_osi_windows(void) { return acpi_gbl_osi_data; }
 /* ACPICA's name of `status` (AE_NOT_FOUND), or null for a code it does not
  * define. A table lookup: it needs no session and logs nothing. */
 const char *stela_acpi_status_name(acpi_status status) {
     const struct acpi_exception_info *info = acpi_ut_validate_exception(status);
     return info ? info->name : 0;
+}
+/* Toggle ACPICA's interpreter slack mode for a scoped firmware call (e.g.
+ * AMD \_SB.ALIB returning implicitly without an explicit Return object),
+ * returning the previous setting so the caller always restores it. */
+u8 stela_acpi_set_interpreter_slack(u8 enabled) {
+    u8 previous = acpi_gbl_enable_interpreter_slack;
+    acpi_gbl_enable_interpreter_slack = enabled ? TRUE : FALSE;
+    return previous;
+}
+/* ACPI mode alone (ACPI_ENABLE written to SMI_CMD where SCI_EN is clear), as
+ * Linux's acpi_subsystem_init enters it before any _REG runs. `entered` says
+ * whether this call changed the mode; a later stela_acpi_enable_hardware finds
+ * it entered and writes nothing. The SCI stays without its handler till then. */
+acpi_status stela_acpi_enter_acpi_mode(u8 *entered) {
+    *entered = 0;
+    if (!active) return AE_NOT_EXIST;
+    if (hardware_enabled) return AE_ALREADY_EXISTS;
+    if ((services.capabilities & STELA_ACPI_FULL_CAPABILITIES) != STELA_ACPI_FULL_CAPABILITIES) return AE_SUPPORT;
+    if (acpi_gbl_reduced_hardware || acpi_hw_get_mode() == ACPI_SYS_MODE_ACPI) return AE_OK;
+    acpi_status status = acpi_enable();
+    if (ACPI_SUCCESS(status)) *entered = 1;
+    return status;
 }
 acpi_status stela_acpi_enable_hardware(void) {
     if (!active) return AE_NOT_EXIST;

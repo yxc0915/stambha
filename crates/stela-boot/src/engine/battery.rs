@@ -43,8 +43,28 @@ pub(super) fn publish(power: &stela_drivers::probe::Power) {
         RELAY.pinned(),
         power.batteries.iter().map(|battery| battery.snapshot()),
     );
-    let battery = picked
-        .map(|(_, snapshot)| BatteryState::from_readings(&Readings::acpi(snapshot), ac_online));
+    // A laptop with two packs (a ThinkPad's internal and rear ones) gives
+    // macOS one battery holding both: the picked pack alone would read full
+    // and idle while the firmware drains the other.
+    let mut packs = [Readings::default(); 4];
+    let mut count = 0;
+    for snapshot in power
+        .batteries
+        .iter()
+        .filter_map(|battery| battery.snapshot())
+    {
+        if count < packs.len() {
+            packs[count] = Readings::acpi(snapshot);
+            count += 1;
+        }
+    }
+    let combined = (count > 1)
+        .then(|| Readings::combine(&packs[..count]))
+        .flatten();
+    let battery = picked.map(|(_, snapshot)| {
+        let readings = combined.unwrap_or_else(|| Readings::acpi(snapshot));
+        BatteryState::from_readings(&readings, ac_online)
+    });
     RELAY.publish(
         PowerSnapshot { ac_online, battery },
         picked.map(|(index, _)| index),
@@ -52,11 +72,18 @@ pub(super) fn publish(power: &stela_drivers::probe::Power) {
 }
 
 /// The AML host's timed reading, which a turn asked for, ended: `failure`
-/// names what failed, and it ran `took_ms` of AML. A failure or a slow
-/// reading lengthens the period (`Relay::polled`); the first of each is
-/// said, and a reading that succeeds again.
-pub(super) fn polled(failure: Option<&str>, took_ms: u64) {
-    let polled = RELAY.polled(failure.is_some(), took_ms);
+/// names the battery's, `ac_failure` the AC adapter's, and it ran `took_ms`
+/// of AML. A failed battery or a slow reading lengthens the period, a failed
+/// adapter does not (`Relay::polled`); the first of each is said, and a
+/// battery that reads again.
+pub(super) fn polled(failure: Option<&str>, ac_failure: Option<&str>, took_ms: u64) {
+    let polled = RELAY.polled(failure.is_some(), ac_failure.is_some(), took_ms);
+    if let Some(failure) = ac_failure.filter(|_| polled.ac_failed) {
+        output::arguments(format_args!(
+            "POWER battery: reading the host's AC adapter failed ({failure}); the battery is \
+             read without it, and this is not said again until one succeeds\n"
+        ));
+    }
     if let Some(failure) = failure.filter(|_| polled.failed) {
         output::arguments(format_args!(
             "POWER battery: reading the host's battery failed ({failure}); the next reading is \

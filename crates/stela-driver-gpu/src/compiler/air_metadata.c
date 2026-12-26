@@ -227,6 +227,56 @@ stela_air_metadata_constructed(LLVMValueRef global)
           !stela_air_log_only(global);
 }
 
+static const char *
+linkage_name(LLVMLinkage linkage)
+{
+   switch (linkage) {
+   case LLVMExternalLinkage: return "external";
+   case LLVMAvailableExternallyLinkage: return "available_externally";
+   case LLVMLinkOnceAnyLinkage: return "linkonce";
+   case LLVMLinkOnceODRLinkage: return "linkonce_odr";
+   case LLVMWeakAnyLinkage: return "weak";
+   case LLVMWeakODRLinkage: return "weak_odr";
+   case LLVMAppendingLinkage: return "appending";
+   case LLVMInternalLinkage: return "internal";
+   case LLVMPrivateLinkage: return "private";
+   case LLVMExternalWeakLinkage: return "extern_weak";
+   case LLVMCommonLinkage: return "common";
+   default: return "other";
+   }
+}
+
+/* A refused global's shape, for its refusal: its name, value type, address
+ * space, linkage, constness, initializer and what else marks it, so a log
+ * of a module no one can send says which construct to support. */
+static bool
+refuse_global(struct stela_air_metadata *t, LLVMValueRef global)
+{
+   size_t name_bytes;
+   const char *name = LLVMGetValueName2(global, &name_bytes);
+   LLVMValueRef initializer = LLVMGetInitializer(global);
+   const char *section = LLVMGetSection(global);
+   char *type = LLVMPrintTypeToString(LLVMGlobalGetValueType(global));
+   const char *value = !initializer                 ? "none"
+                       : LLVMIsPoison(initializer) ? "poison"
+                       : LLVMIsUndef(initializer)  ? "undef"
+                       : LLVMIsNull(initializer)   ? "zero"
+                       : LLVMIsAConstantExpr(initializer) ? "expression"
+                                                           : "value";
+   fail(t, STELA_AIR_TARGET,
+        "unsupported global storage or initializer ABI: @%.*s %.40s in address space %u, %s %s, "
+        "initializer %s%s%s%s%s%s",
+        (int)(name_bytes > 48 ? 48 : name_bytes), name ? name : "", type ? type : "?",
+        LLVMGetPointerAddressSpace(LLVMTypeOf(global)), linkage_name(LLVMGetLinkage(global)),
+        LLVMIsGlobalConstant(global) ? "constant" : "global", value,
+        LLVMIsThreadLocal(global) ? ", thread_local" : "",
+        LLVMIsExternallyInitialized(global) ? ", externally_initialized" : "",
+        section && *section ? ", section \"" : "", section && *section ? section : "",
+        section && *section ? "\"" : "");
+   LLVMDisposeMessage(type);
+   return false;
+}
+
 /* Threadgroup memory is an internal AS3 global, undefined or zeroed as
  * Apple's compiler gives atomics, which Metal never initializes; constant
  * data is an initialized internal or private AS2 constant, or a global
@@ -250,7 +300,7 @@ stela_air_metadata_global(struct stela_air_metadata *t, LLVMValueRef global,
                (t->constructed && stela_air_metadata_constructed(global));
    if ((!threadgroup && !data) || LLVMIsThreadLocal(global) || LLVMIsExternallyInitialized(global) ||
        (section && *section))
-      return fail(t, STELA_AIR_TARGET, "unsupported global storage or initializer ABI");
+      return refuse_global(t, global);
    size_t metadata_count;
    LLVMValueMetadataEntry *metadata = LLVMGlobalCopyAllMetadata(global, &metadata_count);
    LLVMDisposeValueMetadataEntries(metadata);
@@ -1209,6 +1259,10 @@ output_type(const struct stela_air_stage_io *io)
    case STELA_AIR_VARYING: case STELA_AIR_RENDER_TARGET: return stage_varying(io->primitive);
    case STELA_AIR_POINT_SIZE: case STELA_AIR_DEPTH: case STELA_AIR_CLIP_DISTANCE:
       return io->primitive == STELA_AIR_FLOAT && scalar;
+   /* Indices of any width, which the output widens: VFX's particle meshes,
+    * Weather's among them, write them as uchar. */
+   case STELA_AIR_LAYER: case STELA_AIR_VIEWPORT:
+      return scalar && io->primitive >= STELA_AIR_CHAR && io->primitive <= STELA_AIR_UINT;
    case STELA_AIR_PRIMITIVE_CULLED:
       return io->type_name_bytes == strlen("bool") && !memcmp(io->type_name, "bool", strlen("bool"));
    default: return integer && scalar; /* Indices, the primitive ID, masks and stencil. */
@@ -2424,8 +2478,15 @@ metadata_arguments(struct stela_air_metadata *t, LLVMValueRef fn, LLVMValueRef a
          bool typed = builtin == STELA_AIR_FRONT_FACING ? width == 1 :
                       builtin == STELA_AIR_POINT_COORD ? LLVMGetTypeKind(type) == LLVMFloatTypeKind :
                       width == 16 || width == 32;
-         if (components > lanes || (vector && components < 2) || !typed)
-            return fail(t, STELA_AIR_ARGUMENT, "unsupported builtin type at %u", index);
+         if (components > lanes || (vector && components < 2) || !typed) {
+            unsigned length = 0;
+            const char *text = LLVMGetMDString(fields[1], &length);
+            /* An integer's width, or zero and the LLVM type kind. */
+            return fail(t, STELA_AIR_ARGUMENT,
+                        "unsupported builtin type at %u: %.*s of %u lanes of i%u (kind %u)", index,
+                        (int)length, text ? text : "", components, width,
+                        (unsigned)LLVMGetTypeKind(type));
+         }
       }
       if (io) {
          io->buffer = desc; io->primitive = primitive; io->argument_buffer = indirect;

@@ -542,6 +542,7 @@ mod tests {
                 registers: |_| 0,
                 aperture: Some(2),
                 takeover: crate::xe::takeover,
+                keeps_picture: |_| false,
                 dma_bits: crate::xe::dma_bits,
                 integrated: crate::xe::integrated,
                 probed_integrated: None,

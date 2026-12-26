@@ -13,6 +13,7 @@ pub mod efi;
 pub use stela_gpu_maintenance as gpu;
 mod net;
 mod progress;
+mod report;
 pub mod restore;
 mod setup;
 
@@ -68,6 +69,58 @@ Options:
 }
 
 const ABOUT: &str = "Make and maintain the USB stick that installs macOS on a PC with Stambha";
+const README: &str = include_str!("../../../README.md");
+const LICENSE: &str = include_str!("../../../LICENSE");
+const SECURITY: &str = include_str!("../../../SECURITY.md");
+const CONTRIBUTING: &str = include_str!("../../../CONTRIBUTING.md");
+const DISCLAIMER: &str = include_str!("../../../DISCLAIMER");
+const NOTICE: &str = include_str!("../../../NOTICE");
+
+#[derive(clap::Subcommand)]
+#[allow(clippy::large_enum_variant)] // One is made per run.
+enum CliCommand {
+    /// Display the project README.md
+    #[command(hide = true)]
+    Readme,
+    /// Display the project license
+    #[command(hide = true)]
+    License,
+    /// Display the project SECURITY.md
+    #[command(hide = true)]
+    Security,
+    /// Display the project CONTRIBUTING.md
+    #[command(hide = true)]
+    Contributing,
+    /// Display the project NOTICE
+    #[command(hide = true)]
+    Notice,
+    /// Display the project DISCLAIMER
+    #[command(hide = true)]
+    Disclaimer,
+    /// See the last speed report sent, and turn them on or off
+    Report {
+        /// Send speed reports
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        /// Send no speed reports
+        #[arg(long)]
+        off: bool,
+    },
+    #[command(flatten)]
+    Setup(setup::Command),
+}
+
+#[allow(clippy::large_enum_variant)] // One is made per run.
+enum Action {
+    Readme,
+    License,
+    Security,
+    Contributing,
+    Notice,
+    Disclaimer,
+    Report { on: bool, off: bool },
+    Setup(setup::Request),
+}
 
 #[derive(Parser)]
 #[command(
@@ -81,7 +134,7 @@ const ABOUT: &str = "Make and maintain the USB stick that installs macOS on a PC
 )]
 pub(crate) struct Cli {
     #[command(subcommand)]
-    command: Option<setup::Command>,
+    command: Option<CliCommand>,
     /// Show what would change, and change nothing
     #[arg(short = 'n', long, global = true)]
     dry_run: bool,
@@ -91,16 +144,23 @@ pub(crate) struct Cli {
 }
 
 impl Cli {
-    /// The request the command line names: without a command, the home
+    /// The action the command line names: without a command, the home
     /// screen, which looks at the sticks and offers the next step.
-    fn request(self) -> Result<setup::Request, clap::Error> {
+    fn action(self) -> Result<Action, clap::Error> {
         let global = setup::Global {
             dry_run: self.dry_run,
             yes: self.yes,
         };
         match self.command {
-            Some(command) => command.request(global),
-            None => Ok(setup::Request::home(global)),
+            Some(CliCommand::Readme) => Ok(Action::Readme),
+            Some(CliCommand::License) => Ok(Action::License),
+            Some(CliCommand::Security) => Ok(Action::Security),
+            Some(CliCommand::Contributing) => Ok(Action::Contributing),
+            Some(CliCommand::Notice) => Ok(Action::Notice),
+            Some(CliCommand::Disclaimer) => Ok(Action::Disclaimer),
+            Some(CliCommand::Report { on, off }) => Ok(Action::Report { on, off }),
+            Some(CliCommand::Setup(command)) => Ok(Action::Setup(command.request(global)?)),
+            None => Ok(Action::Setup(setup::Request::home(global))),
         }
     }
 }
@@ -132,10 +192,37 @@ pub fn main() -> ExitCode {
         eprintln!("{text}");
         return ExitCode::from(2);
     }
-    let result = Cli::parse()
-        .request()
-        .unwrap_or_else(|error| error.exit())
-        .run();
+    let result = match Cli::parse().action().unwrap_or_else(|error| error.exit()) {
+        Action::Readme => {
+            print!("{README}");
+            return ExitCode::SUCCESS;
+        }
+        Action::License => {
+            print!("{LICENSE}");
+            return ExitCode::SUCCESS;
+        }
+        Action::Security => {
+            print!("{SECURITY}");
+            return ExitCode::SUCCESS;
+        }
+        Action::Contributing => {
+            print!("{CONTRIBUTING}");
+            return ExitCode::SUCCESS;
+        }
+        Action::Notice => {
+            print!("{NOTICE}");
+            return ExitCode::SUCCESS;
+        }
+        Action::Disclaimer => {
+            print!("{DISCLAIMER}");
+            return ExitCode::SUCCESS;
+        }
+        Action::Report { on, off } => report::command(on, off),
+        Action::Setup(request) => request.run(),
+    };
+    if result.is_ok() {
+        report::after_command();
+    }
     let code = match result {
         Ok(()) => ExitCode::SUCCESS,
         // The report named what is due.
@@ -227,7 +314,12 @@ mod tests {
     }
 
     pub(crate) fn parse(words: &[&str]) -> Result<setup::Request, clap::Error> {
-        Cli::try_parse_from(std::iter::once("stela").chain(words.iter().copied()))?.request()
+        match Cli::try_parse_from(std::iter::once("stela").chain(words.iter().copied()))?
+            .action()?
+        {
+            Action::Setup(request) => Ok(request),
+            _ => panic!("expected a setup command"),
+        }
     }
 
     #[test]
@@ -248,6 +340,23 @@ mod tests {
             "boot-log",
         ] {
             assert!(!help.contains(hidden), "{hidden}: {help}");
+        }
+        for text in [
+            "readme",
+            "license",
+            "security",
+            "contributing",
+            "notice",
+            "disclaimer",
+        ] {
+            assert!(
+                !help.contains(&format!(
+                    "
+  {text} "
+                )),
+                "{text}: {help}"
+            );
+            assert!(Cli::try_parse_from(["stela", text]).is_ok(), "{text}");
         }
         assert!(
             help.contains("-n, --dry-run") && help.contains("-y, --yes"),
