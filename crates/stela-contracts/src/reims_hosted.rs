@@ -23,9 +23,8 @@ const VERSION_OFFSET: u64 = 4;
 /// at previously unused offsets or behind new feature bits.
 pub const OUTER_VERSIONS: [u64; 2] = [2, 3];
 /// Wire version reported to the inner ARM64 guest on reads of register 4.
-/// Stage A keeps `2` for the existing wire-v2 guest kext and Metal bundle;
-/// Stage B switches this single constant to `3` with the rebuilt guest driver.
-pub const INNER_VERSION: u64 = 2;
+/// The embedded guest kext and Metal bundle speak `3` and start with no other.
+pub const INNER_VERSION: u64 = 3;
 const SURFACE_PAGES: u64 = 1;
 const POOL_FEATURES_HI: u64 = (1 << 25) | (1 << 27);
 const DOORBELL_PAGES_HI: u64 = 1 << (46 - 32);
