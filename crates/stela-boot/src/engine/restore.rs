@@ -57,6 +57,11 @@ pub enum Mode {
     /// The same, with the inventory's Update identity: restored_update
     /// installs over the installed system and keeps its data.
     Update,
+    /// [`Self::Update`] of a system [`Self::DevelopmentInstall`] installed,
+    /// as the same board and under the same FDR policy. Whether
+    /// restored_update honors that policy is unverified: where it does not,
+    /// the update stops with its FDR error.
+    DevelopmentUpdate,
     /// The option study, with its explicit identity.
     Study,
 }
@@ -67,8 +72,19 @@ impl Mode {
             Self::Install => "INSTALL",
             Self::DevelopmentInstall => "DEVELOPMENT INSTALL",
             Self::Update => "UPDATE",
+            Self::DevelopmentUpdate => "DEVELOPMENT UPDATE",
             Self::Study => "RESTORE STUDY",
         }
+    }
+
+    /// Whether the restore updates the installed system in place.
+    fn updates(self) -> bool {
+        matches!(self, Self::Update | Self::DevelopmentUpdate)
+    }
+
+    /// Whether the restore runs as a development board without FDR.
+    fn development(self) -> bool {
+        matches!(self, Self::DevelopmentInstall | Self::DevelopmentUpdate)
     }
 }
 
@@ -353,6 +369,8 @@ pub struct Experiment {
     usb: UsbId,
     driver: Driver<Source, MuxStream>,
     proxy: Option<ReverseProxy>,
+    /// The network the signing requests use ([`Self::keep_network`]).
+    kept: Option<network::Shared>,
     terminal: bool,
     /// The restore failed: why, and the counter then. The board stops
     /// [`FAILURE_GRACE_MS`] later.
@@ -426,6 +444,9 @@ pub struct Services {
     pub signer: Option<stela_runtime::restore::tss::Signer>,
     pub fdr_storage: Option<Box<dyn BlockDevice>>,
     pub network: Option<network::Shared>,
+    /// The network the signing requests and a remote image use, kept alive
+    /// between them while the restore runs ([`Experiment::keep_network`]).
+    pub kept: Option<network::Shared>,
     /// Whether a signing request the staged answers do not hold can reach
     /// Apple's signing server over the host network.
     pub signing_network: bool,
@@ -819,13 +840,14 @@ impl Experiment {
             signer,
             fdr_storage,
             network,
+            kept,
             signing_network,
         } = services;
         let manifest = inventory(handoff)?;
         let remote = source.remote.is_some();
         let prefetch_chunks = prefetch_chunks(source.reads_ahead());
         let purpose = match mode {
-            Mode::Update => Purpose::Update,
+            Mode::Update | Mode::DevelopmentUpdate => Purpose::Update,
             Mode::Install | Mode::DevelopmentInstall | Mode::Study => Purpose::Erase,
         };
         let identity = match identity {
@@ -852,6 +874,7 @@ impl Experiment {
             match mode {
                 Mode::Study => "RESTORE STUDY UNQUALIFIED",
                 Mode::DevelopmentInstall => "DEVELOPMENT INSTALL TSS-ENABLED FDR-OFFLINE",
+                Mode::DevelopmentUpdate => "DEVELOPMENT UPDATE TSS-ENABLED FDR-OFFLINE",
                 mode => mode.label(),
             },
             manifest.product_build,
@@ -881,22 +904,22 @@ impl Experiment {
         let route = match mode {
             Mode::Install if answers.has_system_image() => Route::Stock,
             Mode::Install => Route::Recovery,
-            Mode::DevelopmentInstall if !answers.has_system_image() => {
+            Mode::DevelopmentInstall | Mode::DevelopmentUpdate if !answers.has_system_image() => {
                 return Err(refuse!(
                     "--development-restore needs a payload containing the macOS system image"
                 ));
             }
-            Mode::DevelopmentInstall => Route::Development,
+            Mode::DevelopmentInstall | Mode::DevelopmentUpdate => Route::Development,
             Mode::Update => Route::Stock,
             Mode::Study => Route::StelaFirmwareStudy,
         };
-        if mode == Mode::DevelopmentInstall && network.is_some() {
+        if mode.development() && network.is_some() {
             return Err(refuse!(
                 "the development restore refuses an FDR reverse-proxy network"
             ));
         }
         if let Some(bytes) = inventory_file(handoff, stela_runtime::restore::fdr::FILE) {
-            if mode == Mode::DevelopmentInstall {
+            if mode.development() {
                 return Err(refuse!(
                     "the development restore refuses an FDR diagnostic/archive"
                 ));
@@ -928,7 +951,7 @@ impl Experiment {
             let staged = staged_answers(handoff);
             let used = stela_runtime::restore::tss::staged::Use::of(
                 staged.as_ref(),
-                mode == Mode::Update,
+                mode.updates(),
                 remote,
             );
             if used == stela_runtime::restore::tss::staged::Use::Update {
@@ -971,7 +994,8 @@ impl Experiment {
                 .prepare()
                 .map_err(|error| refuse!("restore store: {error}", %error))?;
         }
-        let installed_macos = matches!(mode, Mode::Install | Mode::DevelopmentInstall)
+        let installed_macos = (matches!(mode, Mode::Install | Mode::DevelopmentInstall)
+            || mode.updates())
             && !matches!(route, Route::Recovery);
         let driver = Driver::new(answers, route)
             .map_err(|error| refuse!("restore driver: {error}", %error))?;
@@ -979,6 +1003,7 @@ impl Experiment {
             usb,
             driver,
             proxy: network.map(|network| ReverseProxy::new(network, handoff.tsc_hz)),
+            kept,
             terminal: false,
             failure: None,
             ledger: 0,
@@ -990,6 +1015,29 @@ impl Experiment {
             prefetch_chunks,
         })
     }
+    /// Whether the network the restore signs over is to be polled now: it
+    /// is while the restore runs, however long it asks nothing.
+    pub fn network_due(&self) -> bool {
+        !self.terminal
+            && self.kept.as_ref().is_some_and(|network| {
+                network
+                    .0
+                    .try_borrow()
+                    .is_ok_and(|network| network.keep_due())
+            })
+    }
+
+    /// Poll that network ([`network::HostNetwork::keep`]), without the
+    /// guest's devices; the slowest step its adapter took.
+    pub fn keep_network(
+        &mut self,
+        guest: Option<&mut network::GuestNetwork>,
+    ) -> Option<(&'static str, u64)> {
+        let mut network = self.kept.as_ref()?.0.try_borrow_mut().ok()?;
+        network.keep(guest);
+        network.slowest_step()
+    }
+
     /// Read ahead from the host's storage, without the guest's devices.
     pub fn pump(&mut self) {
         let source = self.driver.answers.store.reader_mut();
@@ -1132,15 +1180,20 @@ impl Experiment {
                 if self.installed_macos {
                     super::bundle_repair::installed();
                 }
+                if self.mode.updates() {
+                    super::update::restore_finished();
+                }
                 output::arguments(format_args!(
                     "{}\n",
                     match self.mode {
                         Mode::Install =>
-                            "INSTALL protocol complete; restart into recoveryOS (Stela)",
+                            "INSTALL protocol complete; restart into recoveryOS (Stambha)",
                         Mode::DevelopmentInstall => {
                             "DEVELOPMENT INSTALL protocol complete; TSS enabled, FDR offline/unprovisioned; installed boot remains unqualified"
                         }
-                        Mode::Update => "UPDATE protocol complete; reboot into macOS (Stela)",
+                        Mode::Update | Mode::DevelopmentUpdate => {
+                            "UPDATE protocol complete; reboot into macOS (Stambha)"
+                        }
                         Mode::Study => {
                             "RESTORE STUDY protocol complete; installed boot is unqualified"
                         }
@@ -1158,7 +1211,7 @@ impl Experiment {
                         match self.mode {
                             Mode::Install => "the install",
                             Mode::DevelopmentInstall => "the development install",
-                            Mode::Update => "the update",
+                            Mode::Update | Mode::DevelopmentUpdate => "the update",
                             Mode::Study => "the restore study",
                         },
                         error.summary()

@@ -25,14 +25,24 @@ use stela_runtime::net::{NetError, stack::DHCP_WAIT_US};
 const HIDDEN: &str = "<ssid>";
 
 /// Which of the host's adapters macOS's network takes, given each one's
-/// `carriers` now and whether it is `wireless`, in probe order: the first
-/// with carrier; else, when a Wi-Fi network is configured (`--wifi`), the
-/// first Wi-Fi adapter, whose keeper joins that network once the guest
-/// owns it; else the first. A Wi-Fi adapter has no carrier before its
-/// keeper runs, so on a laptop whose Ethernet port precedes its Wi-Fi and
-/// has no cable, the first adapter was always the empty port and macOS
-/// had no network although Wi-Fi was configured.
-pub fn guest_adapter(carriers: &[bool], wireless: &[bool], wifi_configured: bool) -> usize {
+/// `carriers` now, whether it is `wireless` and whether it is an attached
+/// iPhone, in probe order: the first with carrier; else, when a Wi-Fi
+/// network is configured (`--wifi`) or macOS's own Wi-Fi menu is to choose
+/// one, the first Wi-Fi adapter, whose keeper joins that network once the
+/// guest owns it; else the first iPhone that has opened its tethering link
+/// (`UsbIphone::opened`; the caller leaves out one only charging), whose
+/// carrier is down until its first carrier answer: the guest's link comes
+/// up when the phone's does, without reselecting another adapter; else
+/// the first. A Wi-Fi adapter has no carrier before its keeper runs, so on a
+/// laptop whose Ethernet port precedes its Wi-Fi and has no cable, the first
+/// adapter was always the empty port and macOS had no network although Wi-Fi
+/// was configured.
+pub fn guest_adapter(
+    carriers: &[bool],
+    wireless: &[bool],
+    iphone: &[bool],
+    wifi_configured: bool,
+) -> usize {
     carriers
         .iter()
         .position(|&carrier| carrier)
@@ -41,6 +51,7 @@ pub fn guest_adapter(carriers: &[bool], wireless: &[bool], wifi_configured: bool
                 .then(|| wireless.iter().position(|&wireless| wireless))
                 .flatten()
         })
+        .or_else(|| iphone.iter().position(|&iphone| iphone))
         .unwrap_or(0)
 }
 
@@ -89,6 +100,41 @@ pub fn guest_switch(
         .position(|&since| steady(since, now_ms, SPARE_STEADY_MS))
 }
 
+/// How long the choice of macOS's adapter waits for a wired link while no
+/// network is configured ([`wired_wait`]): a PHY's negotiation takes up to
+/// about 3 s from its adapter's start.
+pub const WIRED_WAIT_MS: u64 = 4_000;
+
+/// Whether the choice of macOS's adapter waits for a wired link: no adapter
+/// has `carriers` yet, the Wi-Fi chip has no network of its own to join, so
+/// a cable is to win, and a wired adapter is there that cannot take over
+/// later ([`guest_switch`]) because its driver does not write the guest's
+/// station address (`adopts`), or an Intel PCH port, which is waited for
+/// although it can.
+pub fn wired_wait(carriers: &[bool], wireless: &[bool], adopts: &[bool]) -> bool {
+    !carriers.contains(&true)
+        && wireless.contains(&true)
+        && wireless
+            .iter()
+            .zip(adopts)
+            .any(|(&wireless, &adopts)| !wireless && !adopts)
+}
+
+/// Which spare macOS's network goes back to with no link anywhere: from a
+/// wired adapter down for [`SWITCH_AFTER_MS`], the Wi-Fi chip it came from
+/// (`wireless_spares`), which macOS's own Wi-Fi menu then scans and joins
+/// with. Left on the port, every join after a cable was pulled was refused.
+pub fn wifi_home(
+    now_ms: u64,
+    down_since_ms: Option<u64>,
+    wireless: bool,
+    wireless_spares: &[bool],
+) -> Option<usize> {
+    (!wireless && steady(down_since_ms, now_ms, SWITCH_AFTER_MS))
+        .then(|| wireless_spares.iter().position(|&wireless| wireless))
+        .flatten()
+}
+
 /// [`guest_adapter`] among the adapters whose station address is `usable`,
 /// in the same order; none when no adapter has one. The guest's USB
 /// Ethernet adapter takes its host adapter's address, so an Intel Wi-Fi
@@ -98,6 +144,7 @@ pub fn guest_switch(
 pub fn usable_guest_adapter(
     carriers: &[bool],
     wireless: &[bool],
+    iphone: &[bool],
     usable: &[bool],
     wifi_configured: bool,
 ) -> Option<usize> {
@@ -112,7 +159,14 @@ pub fn usable_guest_adapter(
             .map(|&index| of.get(index).copied().unwrap_or(false))
             .collect()
     };
-    Some(kept[guest_adapter(&pick(carriers), &pick(wireless), wifi_configured)])
+    Some(
+        kept[guest_adapter(
+            &pick(carriers),
+            &pick(wireless),
+            &pick(iphone),
+            wifi_configured,
+        )],
+    )
 }
 
 /// `text` with the network's name `ssid` written `<ssid>` wherever it
@@ -315,6 +369,109 @@ pub fn address<T>(
     };
     cut.wait_us.set(None);
     (result, retried)
+}
+
+/// How often the install's own network is served while nothing reads it
+/// ([`keep_every_ms`]): a Wi-Fi link's connection keeper runs only when its
+/// link is polled, at the pace the guest's idle Wi-Fi is; a wired link needs
+/// it for its DHCP lease alone.
+const KEEP_STEADY_MS: u64 = 3;
+const KEEP_SLOW_MS: u64 = 100;
+
+/// How many milliseconds may pass without a poll of the install's own
+/// network before the host service polls it. `steady`: its link is a Wi-Fi
+/// keeper's, or it is getting an address. While transfers are open
+/// (`in_use`) their owner polls it, and only a pause in that is filled.
+///
+/// An Offline install asks Apple for signatures about 15 minutes after its
+/// Wi-Fi got an address, and nothing polled the link in between: it was gone
+/// by then, in six installs of six (GitHub #162).
+pub fn keep_every_ms(steady: bool, in_use: bool) -> u64 {
+    match steady && !in_use {
+        true => KEEP_STEADY_MS,
+        false => KEEP_SLOW_MS,
+    }
+}
+
+/// How many requests a link that went may end before they count as failed
+/// attempts ([`LinkWait::forgive`]).
+const FORGIVEN: u32 = 3;
+
+/// Where the search for another adapter stands, which the host service
+/// makes for a request that waits ([`LinkWait::step`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Search {
+    #[default]
+    Idle,
+    /// Asked for; the next host service makes it.
+    Asked,
+    /// The network moved to another adapter.
+    Found,
+    /// No other adapter has a link.
+    Nowhere,
+}
+
+/// What a request does about its network's link now ([`LinkWait::step`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkStep {
+    /// The link is there: send it.
+    Go,
+    /// Ask again at a later service.
+    Wait,
+    /// Have another adapter looked for, then ask again.
+    Search,
+    /// The wait is over: the attempt failed.
+    Fail,
+}
+
+/// A request's wait for its network's link, before the request counts as a
+/// failed attempt. A link that dropped joins again by itself in seconds
+/// while it is polled, but the five attempts' pauses alone are 15 s, less
+/// than one scan, join and handshake may take.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkWait {
+    /// Since when the link has been waited for, none while it is there.
+    since_ms: Option<u64>,
+    /// The network moved to another adapter in this wait: it moves at most
+    /// once in each, so two dead adapters do not take turns for good.
+    moved: bool,
+    losses: u32,
+}
+
+impl LinkWait {
+    /// The step at `now_ms`, `ready` being whether the network can carry a
+    /// request, `patience_ms` how long it may take to and `search` the last
+    /// word on another adapter, which is asked for once that has passed. A
+    /// move starts the wait again, for the new adapter.
+    pub fn step(&mut self, now_ms: u64, ready: bool, patience_ms: u64, search: Search) -> LinkStep {
+        if ready {
+            (self.since_ms, self.moved) = (None, false);
+            return LinkStep::Go;
+        }
+        if search == Search::Found {
+            (self.since_ms, self.moved) = (Some(now_ms), true);
+        }
+        let since = *self.since_ms.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since) < patience_ms {
+            return LinkStep::Wait;
+        }
+        match search {
+            Search::Idle if !self.moved => LinkStep::Search,
+            Search::Asked | Search::Found => LinkStep::Wait,
+            Search::Idle | Search::Nowhere => {
+                (self.since_ms, self.moved) = (None, false);
+                LinkStep::Fail
+            }
+        }
+    }
+
+    /// Whether a request its link ended is made again once the link is
+    /// back, not counted as an attempt: the first [`FORGIVEN`] are, so a
+    /// link that drops at every request still ends.
+    pub fn forgive(&mut self) -> bool {
+        self.losses = self.losses.saturating_add(1);
+        self.losses <= FORGIVEN
+    }
 }
 
 /// What became of the host adapter's receive signal once the guest's link

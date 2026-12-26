@@ -78,7 +78,7 @@ impl core::fmt::Display for ClaimError {
             }
             Self::UnsupportedHeader(kind) => write!(f, "its header type {kind} is unsupported"),
             Self::UnsupportedRole(FunctionRole::Unverified) => f.write_str(
-                "Stela could not confirm it is a physical PCI function: the PCI census found a \
+                "Stambha could not confirm it is a physical PCI function: the PCI census found a \
                  defect on it, or on a function whose virtual function it could be",
             ),
             Self::UnsupportedRole(FunctionRole::Virtual) => {
@@ -471,9 +471,11 @@ fn extended<C: ConfigSpace>(config: &C) -> Result<(), ClaimError> {
             }
             _ => {
                 inactive(config, offset + 4, 3)?;
-                if read16(config, offset + 6)? & 0x100 == 0 {
-                    return Err(ClaimError::Active { offset: offset + 6 });
-                }
+                // Its status is read for a response alone: with the interface
+                // disabled the function issues no page request, and Skylake's
+                // GPU leaves Stopped clear then. Linux looks at Stopped only
+                // before it enables the interface (`pci_enable_pri`).
+                read16(config, offset + 6)?;
             }
         }
     }

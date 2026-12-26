@@ -35,6 +35,11 @@ pub(super) fn system(options: &System) -> Result<(), Error> {
     if options.trackpad.is_some() && !options.input {
         return Err(Error::Constraint(Constraint::TrackpadDependency));
     }
+    // --input brings --audio once the feature defaults apply, and
+    // --no-audio takes it away.
+    if options.usb_audio && (options.no_audio || !(options.audio || options.input)) {
+        return Err(Error::Constraint(Constraint::UsbAudioDependency));
+    }
     core_trial(options)
 }
 
@@ -126,7 +131,7 @@ fn install(options: &System) -> Result<(), Error> {
     if options.update_restore && options.install.is_none() {
         return Err(Error::Constraint(Constraint::UpdateDependency));
     }
-    if options.development_restore && (options.install.is_none() || options.update_restore) {
+    if options.development_restore && options.install.is_none() {
         return Err(Error::Constraint(Constraint::DevelopmentRestore));
     }
     if options.verify_on_read && options.install.is_none() && !options.restore {

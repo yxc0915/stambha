@@ -1121,6 +1121,47 @@ fn refused_frames_are_dropped_and_counted_while_valid_data_flows() {
     drop(link);
     assert_eq!(provider.load(Ordering::Relaxed), 1);
 }
+/// An AP's group traffic before message 3's GTK, as a Framework 13's MT7925
+/// heard it in a WPA3 network's 4-way handshake: each frame is dropped, and
+/// the handshake's answer goes out, where the answer failed with `NoKey` and
+/// the join with it.
+#[test]
+fn group_traffic_before_the_keys_never_fails_the_handshakes_answer() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let (mut link, model, join, bss, _) = setup_link();
+    associate(&mut link, &model, join, bss);
+    drop(drain_notices(&mut link));
+    incoming(&model, &data(true), Some((19, 2, 1)), false);
+    link.send_control(&control(), None).unwrap();
+    assert_eq!(link.rejected_frames(), 1);
+    finish_tx(&model);
+    link.service().unwrap();
+    incoming(&model, &data(true), Some((19, 2, 2)), false);
+    link.service().unwrap();
+    assert_eq!(link.rejected_frames(), 2);
+    // With the GTK the same traffic is data.
+    secure(&mut link);
+    incoming(&model, &data(true), Some((19, 2, 3)), false);
+    assert!(link.receive().unwrap().is_some());
+    assert_eq!(link.rejected_frames(), 2);
+    stop(&mut link, &model);
+}
+/// The same traffic while the station still authenticates.
+#[test]
+fn group_traffic_during_a_join_is_dropped_without_failing_service() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let (mut link, model, join, bss, _) = setup_link();
+    scan_join(&mut link, &model, join, bss);
+    incoming(&model, &data(true), Some((19, 2, 1)), false);
+    link.service().unwrap();
+    assert_eq!(link.rejected_frames(), 1);
+    assert_eq!(link.phase(), Phase::Joining);
+    stop(&mut link, &model);
+}
 #[test]
 fn a_refused_frame_never_holds_back_transmission() {
     if crate::test_process::isolate_model() {
@@ -1394,6 +1435,47 @@ fn a_wrong_peer_management_frame_during_join_is_dropped_without_failing_service(
     link.configure().unwrap();
     assert_eq!(link.phase(), Phase::Associated);
     stop(&mut link, &model);
+    drop(link);
+    assert_eq!(provider.load(Ordering::Relaxed), 1);
+}
+#[test]
+fn a_non_beacon_management_frame_during_scan_is_dropped_without_failing_service() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let (mut link, model, _join, bss, provider) = setup_link();
+    link.begin_scan(
+        scan::Request::new(vec![CHANNEL], vec![], vec![]).unwrap(),
+        1_000_000,
+    )
+    .unwrap();
+    // A neighbor's non-beacon management frame (e.g., Authentication) arriving
+    // while scanning must be dropped into rejected_frames rather than failing
+    // service().
+    let stray_auth = response(0xb0, &[0, 0, 2, 0, 0, 0]);
+    incoming(&model, &stray_auth, None, false);
+    let mut body = vec![0; 8];
+    body.extend_from_slice(&100u16.to_le_bytes());
+    body.extend_from_slice(&bss.capabilities.to_le_bytes());
+    body.extend_from_slice(&bss.elements);
+    let mut beacon = response(0x80, &body);
+    beacon[4..10].copy_from_slice(&Mac::BROADCAST.0);
+    incoming(&model, &beacon, None, false);
+    link.service().unwrap();
+    assert_eq!(link.rejected_frames(), 1);
+    link.service().unwrap();
+    assert!(link.bss().next().is_some());
+    done(&model);
+    link.service().unwrap();
+    // SAFETY: complete source-model terminal scan and old-user drain.
+    unsafe { link.retire_scan_after_drain() }.unwrap();
+    link.stop().unwrap();
+    assert_eq!(link.phase(), Phase::ControllerDrain);
+    model.response.lock().unwrap().clc_processing = false;
+    model.bar.0.lock().unwrap().values.insert(0xd4208, 0);
+    // SAFETY: independent model controller, firmware, DMA and IRQ/work fence.
+    unsafe { link.stop_after_quiesce() }.unwrap();
+    assert_eq!(link.phase(), Phase::Stopped);
     drop(link);
     assert_eq!(provider.load(Ordering::Relaxed), 1);
 }

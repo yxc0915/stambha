@@ -13,6 +13,11 @@ struct Model {
     stopping: bool,
     fail_at: Option<usize>,
     ignore_write: Option<u32>,
+    /// A WLAN subsystem reset completes, and whether ownership follows it.
+    wfsys_reset: Option<bool>,
+    /// The firmware-own request, counted from one, that the chip gives the
+    /// driver ownership after.
+    firmware_owns_until: Option<u8>,
 }
 impl Default for Model {
     fn default() -> Self {
@@ -32,6 +37,8 @@ impl Default for Model {
             stopping: false,
             fail_at: None,
             ignore_write: None,
+            wfsys_reset: None,
+            firmware_owns_until: None,
         }
     }
 }
@@ -73,8 +80,27 @@ unsafe impl BarIo for Model {
             // SET_OWN: the firmware takes the function and reports OWN_SYNC.
             *self.registers.get_mut(&offset).unwrap() |= 4;
             self.attempts = 0;
+            if let Some(left) = self.firmware_owns_until.as_mut() {
+                *left -= 1;
+                if *left == 0 {
+                    self.firmware_owns_until = None;
+                    self.own_at_attempt = Some(1);
+                }
+            }
         } else {
-            self.registers.insert(offset, value);
+            let old = self.registers.insert(offset, value);
+            // WFSYS_SW_RST_B released after being held: the subsystem restarts.
+            if offset == 0x40140
+                && old.is_some_and(|old| old & 1 == 0)
+                && value & 1 != 0
+                && let Some(frees) = self.wfsys_reset
+            {
+                self.registers.insert(offset, value | 1 << 4);
+                if frees {
+                    self.attempts = 0;
+                    self.own_at_attempt = Some(1);
+                }
+            }
             if offset == MT_WFDMA0_GLO_CFG && value & DISABLE == 0 {
                 self.stopping = true;
             }
@@ -197,6 +223,91 @@ fn ownership_retries_bound_attempts_and_never_proceed_on_timeout() {
             assert_eq!(c.registers.test_io().operations.len(), count);
         }
     }
+}
+#[test]
+fn a_refused_ownership_is_asked_again_after_wlan_resets_on_the_mt7921_family() {
+    let run = |chip, own_at_attempt, wfsys_reset| {
+        let mut m = Model {
+            own_at_attempt,
+            wfsys_reset,
+            ..Model::default()
+        };
+        m.registers.insert(0xe00f0, 3);
+        m.registers.insert(0x40140, 1);
+        let mut c = setup(chip, m);
+        let found = c.chip_state().unwrap();
+        assert!(c.registers.test_io().operations.iter().all(|op| op.0 == 0));
+        // SAFETY: the model has no ring and no other user.
+        let result = unsafe { block_on(c.driver_own_or_reset(false, found)) };
+        let writes: Vec<_> = c
+            .registers
+            .test_io()
+            .operations
+            .iter()
+            .filter(|op| op.0 == 1 && op.1 == 0x40140)
+            .map(|op| op.2 & 1)
+            .collect();
+        (result, writes, c)
+    };
+    let before = OwnRefusal {
+        lpctl: 4,
+        misc: 3,
+        aspm: false,
+        found: ChipState { lpctl: 4, misc: 3 },
+        rounds: 1,
+    };
+    for chip in [Chip::Mt7902, Chip::Mt7921, Chip::Mt7922] {
+        // Ownership given on request: no reset.
+        let (result, writes, _) = run(chip, Some(3), Some(true));
+        let (owned, refusal) = result.unwrap();
+        assert_eq!((owned.attempts, refusal), (3, None));
+        assert!(writes.is_empty());
+        // Refused ten times, then given after the reset.
+        let (result, writes, mut c) = run(chip, None, Some(true));
+        let (owned, refusal) = result.unwrap();
+        assert_eq!((owned.attempts, refusal), (1, Some(before)));
+        assert_eq!(writes, [0, 1]);
+        block_on(c.stop_dma(true)).unwrap();
+        // Still refused after the reset, or a reset that never completes:
+        // asked from the start again, a bounded number of times.
+        let before = OwnRefusal {
+            rounds: OWN_ROUNDS,
+            ..before
+        };
+        for (reset, step, last) in [
+            (Some(false), "driver own after the reset", 4),
+            (None, "WLAN subsystem reset", 1),
+        ] {
+            let (result, writes, c) = run(chip, None, reset);
+            assert_eq!(result, Err(Error::DriverOwnRefused { before, step, last }));
+            assert_eq!(writes, [0, 1].repeat(usize::from(OWN_ROUNDS)));
+            assert!(c.is_poisoned());
+        }
+    }
+    // The MT7925 keeps its own path.
+    let (result, writes, _) = run(Chip::Mt7925, None, Some(true));
+    assert!(matches!(result, Err(Error::Timeout { .. })));
+    assert!(writes.is_empty());
+}
+/// A chip that gives way only when it is asked from the start again, as
+/// after loading Linux's driver a second time, is owned in that round.
+#[test]
+fn a_chip_that_gives_way_in_a_later_round_is_owned() {
+    let mut m = Model {
+        own_at_attempt: None,
+        wfsys_reset: Some(false),
+        firmware_owns_until: Some(2),
+        ..Model::default()
+    };
+    m.registers.insert(0x40140, 1);
+    let mut c = setup(Chip::Mt7922, m);
+    let found = c.chip_state().unwrap();
+    // SAFETY: the model has no ring and no other user.
+    let (owned, refusal) = unsafe { block_on(c.driver_own_or_reset(false, found)) }.unwrap();
+    assert_eq!(owned.attempts, 1);
+    assert_eq!(refusal.unwrap().rounds, 3);
+    assert!(!c.is_poisoned());
+    block_on(c.stop_dma(true)).unwrap();
 }
 #[test]
 fn firmware_ownership_precedes_the_driver_s_and_bounds_its_attempts() {
@@ -638,4 +749,157 @@ fn unchanged_pinned_prefetch_and_enable_match_except_explicit_polling_irq_policy
             ]
         );
     }
+}
+
+/// The MT7921's `0x41f23c` resolves through the fixed map to BAR offset
+/// `0x9f23c`. A block this function does not decode answers all ones there,
+/// before the write as well as after it, which BOOT 0.6.5-custom-1 saw on
+/// this board while `MT_CONN_ON_LPCTL` and `MT_HW_CHIPID` still answered:
+/// that is an unobservable register, not a function that has gone away.
+#[test]
+fn a_register_block_that_reads_all_ones_is_not_a_dead_function() {
+    let mut m = Model {
+        ignore_write: Some(0x9f23c),
+        ..Model::default()
+    };
+    m.registers.insert(0x9f23c, u32::MAX);
+    let mut c = setup(Chip::Mt7921, m);
+    let result = block_on(c.prepare_firmware(false));
+    assert!(
+        !matches!(
+            result,
+            Err(Error::Readback {
+                address: 0x41f23c,
+                ..
+            }) | Err(Error::Unavailable { address: 0x41f23c })
+        ),
+        "{result:?}"
+    );
+}
+
+/// A register that does take the write but reads back something that is
+/// neither 0 nor all ones is still the fault it was: the write reached it
+/// and did not do what the donor expects.
+#[test]
+fn a_register_that_keeps_a_value_the_write_did_not_set_is_a_fault() {
+    let mut m = Model {
+        ignore_write: Some(0x9f23c),
+        ..Model::default()
+    };
+    m.registers.insert(0x9f23c, 0x1234);
+    let mut c = setup(Chip::Mt7921, m);
+    assert!(matches!(
+        block_on(c.prepare_firmware(false)),
+        Err(Error::Readback {
+            address: 0x41f23c,
+            expected: 0,
+            actual: 0x1234,
+            ..
+        })
+    ));
+}
+
+/// A block that is still asleep before the firmware runs answers the bus's
+/// 0xdead.... pattern; Linux writes the mode and never reads it back.
+#[test]
+fn a_mode_register_still_asleep_before_the_firmware_is_no_fault() {
+    let mut m = Model {
+        ignore_write: Some(0x9f23c),
+        ..Model::default()
+    };
+    m.registers.insert(0x9f23c, 0xdead0003);
+    let mut c = setup(Chip::Mt7922, m);
+    assert_eq!(block_on(c.prepare_firmware(false)), Ok(()));
+}
+
+/// 0xdead0003 at MT_MDP_DCR0, as MiniSkoot32's RZ616 read it, is the chip's
+/// bus pattern for a domain that is asleep, not a value the register kept.
+/// The error names it so, with the ownership and firmware state read just
+/// after; any other wrong value stays a readback fault.
+#[test]
+fn a_mac_register_that_reads_the_asleep_pattern_names_the_chip_state() {
+    let run = |value| {
+        let mut m = Model {
+            ignore_write: Some(0xf000),
+            ..Model::default()
+        };
+        m.registers.insert(0xf000, value);
+        m.registers.insert(0xe00f0, 3);
+        let mut c = setup(Chip::Mt7922, m);
+        block_on(c.driver_own(false)).unwrap();
+        // SAFETY: the model has no peer, key or ring.
+        block_on(unsafe { c.initialize_mac_raw() }).map(|_| ())
+    };
+    assert_eq!(
+        run(0xdead0003),
+        Err(Error::Asleep {
+            address: 0x820cd000,
+            actual: 0xdead0003,
+            lpctl: 0,
+            misc: 3,
+        })
+    );
+    assert_eq!(
+        run(1 << 19),
+        Err(Error::Readback {
+            address: 0x820cd000,
+            mask: 1 << 19,
+            expected: 0,
+            actual: 1 << 19,
+        })
+    );
+    assert_eq!(run(0), Ok(()));
+}
+
+/// The hand-back before a restart or power-off runs Linux's shutdown in
+/// its order: ownership, WFDMA stopped and reset, the WLAN subsystem reset;
+/// the reset still runs when the chip refused ownership, as `remove`
+/// ignores each step's result; and the control is unusable after it.
+#[test]
+fn the_hand_back_owns_stops_dma_and_resets_the_wlan_subsystem_in_linux_s_order() {
+    let run = |own_at_attempt| {
+        let mut m = Model {
+            own_at_attempt,
+            wfsys_reset: Some(false),
+            ..Model::default()
+        };
+        m.registers.insert(0x40140, 1);
+        let mut c = setup(Chip::Mt7922, m);
+        // SAFETY: the model has no ring and no other user.
+        let done = block_on(unsafe { c.hand_back(false) });
+        let writes: Vec<_> = c
+            .registers
+            .test_io()
+            .operations
+            .iter()
+            .filter(|op| op.0 == 1)
+            .map(|op| (op.1, op.2))
+            .collect();
+        (done, writes, c)
+    };
+    let (done, writes, c) = run(Some(1));
+    assert_eq!(
+        done,
+        HandedBack {
+            owned: Ok(1),
+            dma: Ok(()),
+            reset: Ok(()),
+        }
+    );
+    assert!(done.complete());
+    let position = |wanted: &dyn Fn(&(u32, u32)) -> bool| writes.iter().position(wanted).unwrap();
+    let own = position(&|w| *w == (0xe0010, 2));
+    let dma = position(&|w| w.0 == MT_WFDMA0_GLO_CFG);
+    let held = position(&|w| *w == (0x40140, 0));
+    let released = position(&|w| *w == (0x40140, 1));
+    assert!(own < dma && dma < held && held < released, "{writes:x?}");
+    assert!(c.is_poisoned());
+    // Refused: no DMA stop without ownership, the reset still runs.
+    let (done, writes, _) = run(None);
+    assert!(matches!(done.owned, Err(Error::Timeout { .. })));
+    assert_eq!(done.dma, Err(Error::NotDriverOwned));
+    assert_eq!(done.reset, Ok(()));
+    assert!(!done.complete());
+    assert!(!writes.iter().any(|w| w.0 == MT_WFDMA0_GLO_CFG));
+    assert!(writes.contains(&(0x40140, 0)) && writes.contains(&(0x40140, 1)));
 }

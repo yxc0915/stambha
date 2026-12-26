@@ -1,6 +1,6 @@
 //! The Intel stacks' part of the claim: xe's, i915's and the display code's
 //! needs of the boot, in an image built with the Intel port.
-use super::{Before, Identified, Observed, Searched, on_usb, select_firmware};
+use super::{Before, Identified, Observed, Searched, on_usb, read_register, select_firmware};
 use crate::output;
 use alloc::{format, vec::Vec};
 use stela_boot_core::opregion;
@@ -49,6 +49,24 @@ pub(super) static INTEL: Before = Before {
         let chip = recipes::intel_gpu_platform(adapter.device)
             .or(drivers.i915.map(|platform| platform.name));
         let platform = chip.unwrap_or("this platform");
+        // `--intel-gpu-driver xe` on a GPU i915 would drive: an experiment
+        // the log names, or the reason it did not run.
+        if gpu::i915::xe_asked() && (drivers.xe_in_place || drivers.i915.is_some()) {
+            let line = if stela_boot_core::intel_driver::xe_after_hung_probe() {
+                stela_boot_core::intel_driver::hung_probe_line
+            } else {
+                stela_boot_core::intel_driver::line
+            };
+            output::arguments(format_args!(
+                "{}",
+                line(
+                    &format!("{address}"),
+                    platform,
+                    adapter.device,
+                    drivers.xe_in_place,
+                )
+            ));
+        }
         match (drivers.i915.is_some(), drivers.xe) {
             (true, true) => output::arguments(format_args!(
                 "GPU {address}: i915 is offered {platform} first, as upstream Linux binds it to \
@@ -57,7 +75,7 @@ pub(super) static INTEL: Before = Before {
             (false, true) if gpu::xe::force_probed(adapter.device) => {
                 output::arguments(format_args!(
                     "GPU {address}: xe binds {platform} only by Linux's force probe, which \
-                     Stela sets for every device of xe's table: upstream Linux calls xe \
+                     Stambha sets for every device of xe's table: upstream Linux calls xe \
                      experimental on it\n"
                 ))
             }
@@ -77,12 +95,16 @@ pub(super) static INTEL: Before = Before {
         let names = drivers.names();
         // Both take it from Linux's early quirks where those name a method:
         // integrated graphics before Meteor Lake (xe through patch 0230).
-        // Meteor Lake and later and the discrete GPUs find theirs through
-        // BAR 2 themselves.
+        // Meteor Lake and later and the discrete GPUs find theirs
+        // themselves, through BAR 2 or, i915 on Meteor Lake, directly.
         let stolen = (gpu::intel_stolen::method(adapter.device).is_some()
             && (drivers.i915.is_some() || gpu::xe::stolen_from_early_quirks(adapter.device)))
         .then(|| graphics_stolen(&mut observed, names))
         .flatten();
+        let direct = match &drivers.i915 {
+            Some(platform) if platform.name == "METEORLAKE" => direct_memory(&observed),
+            _ => Vec::new(),
+        };
         let mut searched = chipset_bridges(&observed, names);
         if drivers.i915.is_some() {
             searched.extend(host_bridge(&observed));
@@ -94,6 +116,7 @@ pub(super) static INTEL: Before = Before {
             parameters: Some(drivers.parameters(adapter.device, table.is_some(), address)),
             searched,
             stolen,
+            direct,
         })
     },
     register_page: Protection::ReadOnly,
@@ -107,13 +130,18 @@ struct Drivers {
     i915: Option<gpu::i915::Platform>,
     /// Whether xe is handed it.
     xe: bool,
+    /// Whether xe drives it in place of i915 (`--intel-gpu-driver xe`):
+    /// i915, which still registers first, is told to leave it.
+    xe_in_place: bool,
 }
 
 impl Drivers {
     fn of(adapter: &gpu::Adapter) -> Self {
+        let xe = gpu::xe::admits(adapter).is_ok();
         Self {
             i915: gpu::i915::handed(adapter.device),
-            xe: gpu::xe::admits(adapter).is_ok(),
+            xe,
+            xe_in_place: xe && gpu::i915::xe_in_place(adapter.device),
         }
     }
 
@@ -159,11 +187,11 @@ impl Drivers {
         let left_out = controllers.into_iter().flat_map(|files| {
             [
                 (files.huc.is_some() || i915)
-                    .then_some("media controller (HuC): Stela runs no video engine"),
+                    .then_some("media controller (HuC): Stambha runs no video engine"),
                 files
                     .gsc
                     .filter(|_| kept.is_none())
-                    .map(|_| "security controller (GSC): Stela runs no content protection"),
+                    .map(|_| "security controller (GSC): Stambha runs no content protection"),
             ]
         });
         for engine in left_out.flatten() {
@@ -196,6 +224,11 @@ impl Drivers {
         let controllers = gpu::xe::firmware(device);
         let kept = stela_loader::host_firmware::recipes::intel_gsc(device);
         let mut words = Vec::new();
+        // i915 registers first and would bind the device; its probe refuses
+        // one its force-probe list names with a `!`, and xe binds it.
+        if self.xe_in_place {
+            words.push(gpu::command_line::kept_off("i915", device));
+        }
         let drivers = [
             self.i915.is_some().then_some("i915"),
             self.xe.then_some("xe"),
@@ -274,6 +307,58 @@ fn graphics_stolen(observed: &mut Observed<'_>, driver: &str) -> Option<(u64, u6
             None
         }
     }
+}
+
+/// The graphics memory i915 maps at its own physical addresses on Meteor
+/// Lake and Arrow Lake, with one line saying what was found or why i915 has
+/// none. A range that overlaps the host's RAM is left out, as Linux's
+/// `ioremap` refuses RAM.
+fn direct_memory(observed: &Observed<'_>) -> Vec<core::ops::Range<u64>> {
+    let address = observed.adapter.address;
+    let bar = observed.register_bar.physical_span().bytes();
+    let mut read = |offset: usize| {
+        (offset as u64 + 4 <= bar)
+            .then(|| read_register(observed.services, observed.register_bar, offset))
+            .flatten()
+    };
+    let found = match gpu::intel_stolen::direct(&mut read) {
+        Ok(found) => found,
+        Err(why) => {
+            output::arguments(format_args!(
+                "GPU {address}: i915 is given no graphics memory outside the BARs ({why:x?})\n"
+            ));
+            return Vec::new();
+        }
+    };
+    let mut ranges = Vec::new();
+    for (what, memory) in [
+        ("GGTT page table", Some(found.table)),
+        ("graphics stolen memory", found.stolen),
+    ] {
+        let Some(memory) = memory else {
+            output::arguments(format_args!(
+                "GPU {address}: no {what} of a size i915 takes is reported\n"
+            ));
+            continue;
+        };
+        let reserved = observed
+            .services
+            .firmware_reserved(memory.base, memory.size);
+        output::arguments(format_args!(
+            "GPU {address}: {what} of {} KiB at {:#x}, {}\n",
+            memory.size / 1024,
+            memory.base,
+            if reserved {
+                "which i915 maps directly, not through a BAR (Wa_22018444074)"
+            } else {
+                "not given to i915: the firmware's memory map has RAM there"
+            }
+        ));
+        if reserved {
+            ranges.push(memory.base..memory.base + memory.size);
+        }
+    }
+    ranges
 }
 
 /// The PCI-to-ISA bridges of the GPU's segment, with one line each. The

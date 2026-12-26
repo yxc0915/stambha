@@ -17,13 +17,15 @@ const ENABLED: u32 = 1;
 const FIXED_HARDWARE: u8 = 0x7f;
 const SYSTEM_IO: u8 = 1;
 /// `ACPI_PROC_CAP_*` bits: C1 by HLT, C1 with processor throttling and
-/// C2/C3 on multiprocessors (together `ACPI_PROC_CAP_C_CAPABILITY_SMP`), and
-/// C1 and C2/C3 entered by MWAIT.
+/// C2/C3 on multiprocessors (together `ACPI_PROC_CAP_C_CAPABILITY_SMP`),
+/// C1 and C2/C3 entered by MWAIT, and the OS handling hardware-controlled
+/// P-states' interrupts itself (`ACPI_PROC_CAP_COLLAB_PROC_PERF`).
 const CAP_C1_HALT: u32 = 0x0002;
 const CAP_SMP_C1PT: u32 = 0x0008;
 const CAP_SMP_C2C3: u32 = 0x0010;
 const CAP_C1_FFH: u32 = 0x0100;
 const CAP_C2C3_FFH: u32 = 0x0200;
+const CAP_COLLAB_PROC_PERF: u32 = 0x1000;
 /// The Intel processor `_OSC` UUID, 4077A616-290C-47BE-9EBD-D87058713953.
 const PROCESSOR_OSC: [u8; 16] = [
     0x16, 0xa6, 0x77, 0x40, 0x0c, 0x29, 0xbe, 0x47, 0x9e, 0xbd, 0xd8, 0x70, 0x58, 0x71, 0x39, 0x53,
@@ -83,14 +85,23 @@ pub fn apic_id(madt: &[u8], id: u32, device: bool) -> Option<u32> {
 /// The processor capabilities this OS declares, as Linux's
 /// `arch_acpi_set_proc_cap_bits` sets the C-state ones: the MWAIT entries
 /// only on a CPU with MWAIT. The P- and T-state bits Linux also sets are
-/// left out, since this OS manages neither.
-pub fn capabilities(mwait: bool) -> u32 {
-    let halt = CAP_SMP_C2C3 | CAP_SMP_C1PT | CAP_C1_HALT;
+/// left out, since this OS takes neither from ACPI.
+///
+/// On a CPU with hardware-controlled P-states (`hwp`) the OS handles their
+/// interrupts, as Linux declares there. Without it Intel's reference
+/// firmware (`GCAP`) writes `SMI_CMD` to hand those interrupts to its system
+/// management code, which did not return on a ThinkPad P14s Gen 1. Linux
+/// never causes that call on such a CPU. This OS keeps the interrupts off
+/// (`stela_boot_core::host_performance`).
+pub fn capabilities(mwait: bool, hwp: bool) -> u32 {
+    let mut capabilities = CAP_SMP_C2C3 | CAP_SMP_C1PT | CAP_C1_HALT;
     if mwait {
-        halt | CAP_C1_FFH | CAP_C2C3_FFH
-    } else {
-        halt
+        capabilities |= CAP_C1_FFH | CAP_C2C3_FFH;
     }
+    if hwp {
+        capabilities |= CAP_COLLAB_PROC_PERF;
+    }
+    capabilities
 }
 
 /// How the firmware learned the processor capabilities.
@@ -265,6 +276,10 @@ pub struct Cpu {
     /// Intel, AMD or Hygon: the vendors whose `_CST` MWAIT hints Linux uses.
     pub mwait_vendor: bool,
     pub intel: bool,
+    /// AuthenticAMD or HygonGenuine: modern AMD CPUs handle cache coherency
+    /// across hardware CC6 (`SystemIo` C3) without legacy BM_STS polling when
+    /// ARAT and nonstop TSC are present.
+    pub amd: bool,
     /// CPUID leaf 5 ECX and EDX, when MONITOR/MWAIT and the leaf exist.
     pub mwait: Option<(u32, u32)>,
     /// CPUID.06H:EAX[2]: the APIC timer runs in every C-state. Deeper states
@@ -273,6 +288,9 @@ pub struct Cpu {
     /// CPUID.80000007H:EDX[8]: the TSC, which this boot keeps time with,
     /// runs in every C-state.
     pub nonstop_tsc: bool,
+    /// Opt-in (`--io-cstates`): admit System I/O C2/C3 states; off by default
+    /// so non-opted-in boots keep refusing `Entry::SystemIo`.
+    pub allow_io: bool,
 }
 
 /// How an admitted state is entered.
@@ -281,6 +299,8 @@ pub enum Enter {
     Halt,
     /// MWAIT with this hint and interrupts as break events.
     Mwait(u32),
+    /// System I/O read from this 16-bit port (e.g. AMD ACPI C2/C3 `0x414`/`0x415`).
+    IoPort(u16),
 }
 
 /// A state the CPU may enter.
@@ -356,9 +376,21 @@ pub fn admit(states: &[CState], cpu: &Cpu) -> (Vec<Admitted>, Vec<(CState, Refus
                     continue;
                 }
             },
-            Entry::SystemIo(_) => {
-                refused.push((*state, Refusal::IoPort));
-                continue;
+            Entry::SystemIo(address) => {
+                match cpu
+                    .allow_io
+                    .then(|| u16::try_from(address).ok().filter(|&port| port != 0))
+                    .flatten()
+                {
+                    Some(port) => (
+                        Enter::IoPort(port),
+                        cpu.amd && cpu.always_running_timer && cpu.nonstop_tsc,
+                    ),
+                    None => {
+                        refused.push((*state, Refusal::IoPort));
+                        continue;
+                    }
+                }
             }
         };
         let refusal = match state.kind {

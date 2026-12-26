@@ -3,6 +3,7 @@
 
 use super::*;
 use stela_boot_core::beat_pace;
+use stela_boot_core::boot_pe_watch::Place;
 
 /// Exit kinds by `ExitKind` value, then native faults by cause
 /// (`step_timing::fault_slot`), then System exits at device sites, then the
@@ -1055,7 +1056,13 @@ pub(super) fn run<H: Host>(
     let _ = IDENT_AT.compare_exchange(0, began, Ordering::Relaxed, Ordering::Relaxed);
     let ran_since = match RAN_SINCE.compare_exchange(0, began, Ordering::Relaxed, Ordering::Relaxed)
     {
-        Ok(_) => began,
+        Ok(_) => {
+            // The holds and waits of the drivers' start before the guest
+            // are none it waited for, and the `GPU START` line has the GPU
+            // probe's: the first report names the guest's own.
+            let _ = super::storage::host_drivers_waited(tsc_hz);
+            began
+        }
         Err(since) => since,
     };
     let mut service = ServiceTimes::new(heartbeat.beat.at);
@@ -1077,8 +1084,10 @@ pub(super) fn run<H: Host>(
         // The host's work between slices is no exit's time (`PES EXIT TIME`).
         host::outside_resume(slice_started);
         machine.observe_parallel_source(parallel::SourcePhase::SliceEnter);
+        mark_guest(machine);
         let stop = execute(machine, limit);
         machine.observe_parallel_source(parallel::SourcePhase::SliceExit);
+        crate::stop::rest_once_stopped();
         let service_now = host::rdtsc();
         host::outside_pause(service_now);
         let waited = matches!(stop, Stop::Waiting) || machine.yielded_for_interrupt(&stop);
@@ -1088,6 +1097,7 @@ pub(super) fn run<H: Host>(
         // uses none of its translations, and another PE's maintenance
         // broadcast need not wait for it to end (it reads its mail first).
         let (waiting, quiet) = host_work(machine, "slice end", |machine| {
+            mark(Place::Reports);
             // One hold of the devices' lock, which every PE's device accesses
             // take, for everything they left for the reports. A PE whose access
             // waits on the host (a disk's MMIO) can hold it for milliseconds:
@@ -1102,6 +1112,7 @@ pub(super) fn run<H: Host>(
                 report_drained(machine, drained, boot_progress, service_now, tsc_hz);
             }
             service.parts.lap(ServiceParts::REPORTS, host::rdtsc());
+            mark(Place::Service);
             // A wait the limit or the host's inputs ended goes on like a slice.
             let waiting = matches!(stop, Stop::Waiting);
             // The boot PE holds no lock another PE spins on while it waits for
@@ -1121,6 +1132,7 @@ pub(super) fn run<H: Host>(
                 machine.exclude_host_time(|_| service::serve(true, true, &watch));
             }
             service.parts.lap(ServiceParts::SERVICE, host::rdtsc());
+            mark(Place::Pump);
             // The GPUs' work waits for a boot PE that holds no lock, as the
             // service does, for a bounded time (`gpu::pump_due`).
             super::gpu::interrupt_window();
@@ -1143,6 +1155,7 @@ pub(super) fn run<H: Host>(
                     super::gpu::pump();
                 }
                 service.parts.lap(ServiceParts::PUMP, host::rdtsc());
+                mark(Place::Display);
                 // An install's progress, and its screen while macOS draws
                 // nothing new, before the frames that may take it back.
                 if super::install_progress::active() {
@@ -1150,6 +1163,7 @@ pub(super) fn run<H: Host>(
                 }
                 super::display::flush(turn);
                 service.parts.lap(ServiceParts::DISPLAY, host::rdtsc());
+                mark(Place::Disks);
                 // A staged guest disk nobody else stepped lately: one step
                 // with guest code to run, more while idle. What it completed
                 // the home machine's next transfer takes.
@@ -1167,6 +1181,7 @@ pub(super) fn run<H: Host>(
                 }
                 service.parts.lap(ServiceParts::DISK, host::rdtsc());
             });
+            mark(Place::SliceRest);
             if service::shutdown_pending() {
                 let watch = machine.guest_watch();
                 machine.exclude_host_time(|_| service::serve(true, false, &watch));
@@ -1211,6 +1226,7 @@ pub(super) fn run<H: Host>(
             }
             reims_irq_report(machine);
             output::report_log_stores();
+            BOOT_PE.disarm();
             return panicked.unwrap_or(stop);
         }
         cursor.look(now);
@@ -1221,6 +1237,7 @@ pub(super) fn run<H: Host>(
         if heartbeat.stage.is_some() {
             // The beat's later reports, one bounded stage per boundary.
             let _periodic = output::periodic();
+            mark(Place::BeatStep);
             host_work(machine, "beat step", |machine| {
                 heartbeat.step(machine, tsc_hz)
             });
@@ -1238,6 +1255,7 @@ pub(super) fn run<H: Host>(
         ) {
             beat_pace::Due::Full => {
                 let _periodic = output::periodic();
+                mark(Place::Beat);
                 host_work(machine, "beat", |machine| {
                     heartbeat.beat(machine, &mut service, now, tsc_hz)
                 });
@@ -1245,6 +1263,7 @@ pub(super) fn run<H: Host>(
             }
             beat_pace::Due::Short => {
                 let _periodic = output::periodic();
+                mark(Place::Beat);
                 host_work(machine, "beat", |machine| {
                     heartbeat.short_beat(machine, now)
                 });
@@ -1286,7 +1305,14 @@ pub(super) fn host_work<H: Host, R>(
     // Out of its run loop, the PE stays reachable for guest work: a wake
     // with an interrupt for it kicks its core, and the shared count holds
     // for it a stall limit past that or its own timer's deadline.
+    let serving = SERVING_HOST.get(host::processor() as usize);
+    serving.inspect(|depth| {
+        depth.fetch_add(1, Ordering::Relaxed);
+    });
     let result = machine.serve_host(work);
+    serving.inspect(|depth| {
+        depth.fetch_sub(1, Ordering::Relaxed);
+    });
     let took = host::fresh_counter().wrapping_sub(started);
     named_step(part, machine.processor(), took);
     if LONG_STEPS.worth(took, host::COUNTER_HZ / 1000 * LONG_STEP_MILLIS) {
@@ -1300,6 +1326,19 @@ pub(super) fn host_work<H: Host, R>(
         ));
     }
     result
+}
+
+/// Each processor's [`host_work`] calls under way: work it serves while its
+/// PE stays reachable.
+static SERVING_HOST: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+
+/// Whether this processor runs [`host_work`] now, where its PE stays
+/// reachable for guest work.
+#[cfg(feature = "nvk")]
+pub(super) fn serving_host() -> bool {
+    SERVING_HOST
+        .get(host::processor() as usize)
+        .is_some_and(|depth| depth.load(Ordering::Relaxed) != 0)
 }
 
 /// Host work between two slices that is no [`host_work`] call of its own,
@@ -1331,6 +1370,10 @@ fn report_stalls<H: Host>(machine: &Machine<H, parallel::Board>) {
     for (pe, (ticks, phase)) in machine.devices.hub().clock_stalls().iter().enumerate() {
         let millis = u128::from(*ticks) * 1000 / u128::from(host::COUNTER_HZ);
         stalls.push_str(&format!(" {pe}:{millis}/{phase}"));
+    }
+    // Every processor stops together in the firmware's management mode.
+    if let Some(smis) = host::pmu::smi_count() {
+        stalls.push_str(&format!(" smis={smis}"));
     }
     output::arguments(format_args!("{stalls}\n"));
     if let Some(steps) = HOST_STEPS.line(NAMED_STEP_MILLIS, host::COUNTER_HZ) {
@@ -1369,6 +1412,47 @@ const LONG_STEP_MILLIS: u64 = 250;
 /// The long host steps of the boot, of every PE.
 static LONG_STEPS: stela_boot_core::service_watch::LongSteps =
     stela_boot_core::service_watch::LongSteps::new();
+
+/// Where the boot PE is in its run loop, which the other PEs look at
+/// ([`look_boot_pe`]): a boot PE that stops coming back to it leaves a
+/// screen that does not move and a log whose guest lines end with nothing
+/// that names where it stayed (`stela_boot_core::boot_pe_watch`).
+static BOOT_PE: stela_boot_core::boot_pe_watch::Watch =
+    stela_boot_core::boot_pe_watch::Watch::new();
+
+/// The boot PE enters `place`; a silence the other PEs reported in the
+/// place it leaves ended: `BOOT PE BACK`.
+fn mark(place: Place) {
+    if let Some(back) = BOOT_PE.mark(place, host::fresh_counter(), host::COUNTER_HZ) {
+        output::arguments(format_args!("{back}\n"));
+    }
+}
+
+/// The boot PE starts a slice of its guest's code where its guest stands.
+fn mark_guest<H: Host>(machine: &Machine<H, parallel::Board>) {
+    use stela_engine::machine::exception::DAIF_I;
+    let pstate = &machine.cpu.pstate;
+    if let Some(back) = BOOT_PE.mark_guest(
+        host::fresh_counter(),
+        host::COUNTER_HZ,
+        machine.cpu.pc,
+        pstate.el,
+        pstate.daif & DAIF_I != 0,
+    ) {
+        output::arguments(format_args!("{back}\n"));
+    }
+}
+
+/// Another PE `pe`, between two of its slices: whether the boot PE stayed
+/// in one place of its run loop for [`boot_pe_watch::SILENT_SECONDS`]
+/// (`BOOT PE SILENT`, once at each bound).
+///
+/// [`boot_pe_watch::SILENT_SECONDS`]: stela_boot_core::boot_pe_watch::SILENT_SECONDS
+pub(super) fn look_boot_pe(pe: usize) {
+    if let Some(silent) = BOOT_PE.look(host::fresh_counter(), host::COUNTER_HZ, pe) {
+        output::arguments(format_args!("{silent}\n"));
+    }
+}
 
 /// What the boot PE runs at a slice's end, for the GPUs' pump: `quiet` as
 /// for the service, else whether its IRQs are masked, as XNU's spinlocks
@@ -1463,6 +1547,9 @@ pub(super) fn report_drained<H: Host>(
     }
     for (port, line) in drained.usb_transfers {
         output::arguments(format_args!("USB transfer port={port} {line}\n"));
+    }
+    for line in drained.pcie {
+        output::arguments(format_args!("{line}"));
     }
     for (port, line) in drained.usb_host {
         output::arguments(format_args!("XHCI port={port} {line}\n"));
@@ -1634,6 +1721,13 @@ pub(super) struct Heartbeat {
     pub(super) pe_counts: Vec<parallel::Counts>,
     /// The host package's energy counter at the last beat (`PES CLOCK`).
     pub(super) package_energy: stela_boot_core::host_clock::PackageEnergy,
+    /// The heartbeats in a row that found the package at its power limit
+    /// (`stela_boot_core::cpu_balance`), and the integrated GPU's clock as
+    /// the cores took the balanced request for it.
+    pub(super) held: stela_boot_core::cpu_balance::Watch,
+    pub(super) gpu_before_balance: Option<stela_boot_core::gpu_clock::Reading>,
+    /// This core's SMI count at the last beat, where it has one.
+    pub(super) smis: Option<u64>,
     /// `HOST CLOCK ALL BUSY` was written.
     pub(super) all_busy_written: bool,
     /// The shared count at the last beat, 0 before the first.
@@ -1732,6 +1826,9 @@ impl Heartbeat {
             retired: machine.retired_instructions(),
             pe_counts: parallel::counts(machine),
             package_energy: stela_boot_core::host_clock::PackageEnergy::new(),
+            held: Default::default(),
+            gpu_before_balance: None,
+            smis: host::pmu::smi_count(),
             all_busy_written: false,
             clock_count: 0,
             lock_waits: ([0; Call::ALL.len()], 0),
@@ -2022,6 +2119,22 @@ impl Heartbeat {
                         micros(longest),
                     ));
                 }
+                // Gate calls (GPU work) an interrupt or fast IPI from another
+                // core came in while they ran: past the stall limit the
+                // guest's count held for each, so the IPI of macOS's
+                // watchdog check-in did not time out ("WDT timeout: CPU n
+                // failed to respond"). Named once a wait reached the limit.
+                let (calls, ticks, longest) = machine.devices.hub().take_gate_waits();
+                let millis = |ticks: u64| u128::from(ticks) * 1000 / u128::from(host::COUNTER_HZ);
+                if calls != 0 && millis(longest) >= 50 {
+                    output::arguments(format_args!(
+                        "GATE CALL WAITS calls={calls} total_ms={} longest_ms={}: an interrupt or \
+                         IPI waited for a PE held in a GPU call; macOS's clock held for it past \
+                         50 ms, so its watchdog check-in waits instead of panicking\n",
+                        millis(ticks),
+                        millis(longest),
+                    ));
+                }
                 // A core whose counter moved after its synchronization:
                 // the device clock held it at the last value given, once a
                 // boot past a millisecond.
@@ -2147,6 +2260,39 @@ impl Heartbeat {
         }
     }
 
+    /// Have the cores take the balanced request once the beats found the
+    /// package at its power limit for long enough while the integrated GPU
+    /// draws (`stela_boot_core::cpu_balance`).
+    fn balance_when_held(
+        &mut self,
+        pe_clocks: &[stela_boot_core::host_clock::PeClock],
+        elapsed: u64,
+        tsc_hz: u64,
+        package_milliwatts: Option<u64>,
+        gpu: Option<stela_boot_core::gpu_clock::Reading>,
+    ) {
+        use stela_boot_core::cpu_balance::{Beat, WATCHING, held_line};
+        if !WATCHING.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(held_ms) = self.held.beat(Beat {
+            milliseconds: (u128::from(elapsed) * 1000 / u128::from(tsc_hz.max(1))) as u64,
+            held: stela_boot_core::host_clock::package_held(pe_clocks),
+            integrated_i915: super::gpu::INTEGRATED_I915_DRAWS.load(Ordering::Relaxed),
+        }) else {
+            return;
+        };
+        WATCHING.store(false, Ordering::Relaxed);
+        self.gpu_before_balance = gpu;
+        stela_boot_core::host_performance::balance_while_running();
+        // This processor now, the other PEs' where they next publish or wait.
+        host::follow_performance();
+        output::arguments(format_args!(
+            "{}",
+            held_line(held_ms, package_milliwatts, gpu)
+        ));
+    }
+
     /// The guest instructions retired in the interval and, with each PE on
     /// a host core of its own, each PE's rate and time and the lock waits.
     pub(super) fn report_processors<H: Host>(
@@ -2226,9 +2372,11 @@ impl Heartbeat {
                 String::from("PES TIME idle%/spin%/sync%/waits/compiled/shared/halt%/short");
             // Per PE: the interval's share compiling, reading and hashing
             // fetch pages, finding shared blocks, installing blocks, walking
-            // fetch translations and refilling dropped or remade pages.
-            let mut fetches =
-                String::from("PES FETCH compile%/page%/shared%/install%/walk%/refill%");
+            // fetch translations and refilling dropped or remade pages, then
+            // the pages each refill walked again on average.
+            let mut fetches = String::from(
+                "PES FETCH compile%/page%/shared%/install%/walk%/refill%/pages_per_refill",
+            );
             // Per PE: the blocks it holds, its block table's slots, the
             // pages its index finds blocks in, and the code arena parts it
             // released for heap pressure since the last beat; on a shared
@@ -2301,6 +2449,7 @@ impl Heartbeat {
                 "PES ITLBSRC fills_lower/fills_upper/cold_seen/drop_asid/drop_every",
                 "/all_local/all_received/all_forgot/all_kept/made/mail_merged/refilled",
                 "/drop_upper/drop_no_asid/drop_global/leaf_fills/shared_fills",
+                "/refill_hit/refill_unhit/refill_batches/refill_kept",
             ));
             // Per PE: its installs at EL0 and then above EL0 by where the
             // block came from: compiled in a page the store keys (offered
@@ -2461,14 +2610,22 @@ impl Heartbeat {
                     percent(now.halt_ticks.saturating_sub(before.halt_ticks)),
                     now.short_waits.saturating_sub(before.short_waits),
                 ));
+                let source = |counts: &parallel::Counts, at: usize| counts.itlb_sources[at];
+                let refilled = source(now, stela_engine::machine::engine::ITLB_REFILLED)
+                    .saturating_sub(source(before, stela_engine::machine::engine::ITLB_REFILLED));
+                let batches =
+                    source(now, stela_engine::machine::engine::ITLB_REFILL_BATCHES).saturating_sub(
+                        source(before, stela_engine::machine::engine::ITLB_REFILL_BATCHES),
+                    );
                 fetches.push_str(&format!(
-                    " {pe}:{}/{}/{}/{}/{}/{}",
+                    " {pe}:{}/{}/{}/{}/{}/{}/{}",
                     percent(now.compile_ticks.saturating_sub(before.compile_ticks)),
                     percent(now.page_ticks.saturating_sub(before.page_ticks)),
                     percent(now.shared_ticks.saturating_sub(before.shared_ticks)),
                     percent(now.install_ticks.saturating_sub(before.install_ticks)),
                     percent(now.walk_ticks.saturating_sub(before.walk_ticks)),
                     percent(now.refill_ticks.saturating_sub(before.refill_ticks)),
+                    refilled / batches.max(1),
                 ));
                 code.push_str(&format!(
                     " {pe}:{}/{}/{}/{}",
@@ -2789,20 +2946,34 @@ impl Heartbeat {
                     ));
                 }
             }
+            if let Some(count) = host::pmu::smi_count() {
+                let before = self.smis.replace(count);
+                if let Some(line) = before.and_then(|before| {
+                    stela_boot_core::smi::taken_line(
+                        stela_boot_core::smi::taken(before, count),
+                        (u128::from(elapsed) * 1000 / u128::from(tsc_hz.max(1))) as u64,
+                    )
+                }) {
+                    output::arguments(format_args!("{line}"));
+                }
+            }
             // This core's package: one RAPL counter read a beat.
             let package_milliwatts = host::pmu::package_energy().and_then(|(unit, counter)| {
                 self.package_energy
                     .sample(unit, counter, host::rdtsc(), tsc_hz)
             });
+            let gpu_clock = stela_boot_core::gpu_clock::last();
             output::arguments(format_args!(
-                "{}\n",
+                "{}{}\n",
                 stela_boot_core::host_clock::pes_clock(
                     tsc_hz,
                     elapsed,
                     &pe_clocks,
                     package_milliwatts
-                )
+                ),
+                stela_boot_core::gpu_clock::suffix(gpu_clock, self.gpu_before_balance)
             ));
+            self.balance_when_held(&pe_clocks, elapsed, tsc_hz, package_milliwatts, gpu_clock);
             output::arguments(format_args!("{fetches}\n"));
             let mut cache = None;
             if let Some(board) = machine.devices.hub().code_report() {
@@ -2853,20 +3024,50 @@ impl Heartbeat {
                 line.push_str(&format!(" {pc:#x}={count}"));
             }
             output::arguments(format_args!("{line}\n"));
-            // What came before them: an address-space switch since the PE's
-            // previous one or none, and under --profile a sample of where
-            // they were called from.
-            let mut line = String::from("PES WHOLE TLBI TRIGGER same_ttbr0/new_ttbr0");
+            // What came before and after them, by the root and ASID of the
+            // regime EL0 translates in (TTBR0_EL2 under VHE): whether the
+            // root and the ASID were the PE's previous one's, and whether
+            // the first context made at EL0 after it ran through the same
+            // root, another, or none came before the next; under --profile
+            // a sample with the roots, ASIDs and the shared region each root
+            // maps at a global code address the PE ran (the physical address
+            // of its walk's last descriptor), of the previous TLBI, this one
+            // and the next EL0 context.
+            let mut line = String::from(concat!(
+                "PES WHOLE TLBI TRIGGER same_root/new_root/same_asid/new_asid",
+                "/next_same/next_other/next_none",
+            ));
             let mut sampled = String::new();
             for (pe, counts) in per_pe.iter().enumerate() {
                 let trigger = &counts.whole_tlbi_trigger;
                 let [same, new] = trigger.switched;
-                line.push_str(&format!(" {pe}:{same}/{new}"));
-                for [pc, x16, x30, from, to] in trigger.samples {
+                let [same_asid, new_asid] = trigger.asids;
+                let [next_same, next_other, next_none] = trigger.next;
+                line.push_str(&format!(
+                    " {pe}:{same}/{new}/{same_asid}/{new_asid}/{next_same}/{next_other}/{next_none}"
+                ));
+                for [
+                    pc,
+                    x16,
+                    x30,
+                    from,
+                    root,
+                    next,
+                    asids,
+                    region,
+                    next_region,
+                    at,
+                ] in trigger.samples
+                {
                     if pc != 0 {
+                        let asid = |shift: u32| (asids >> shift) & 0xffff;
                         sampled.push_str(&format!(
                             "PES WHOLE TLBI SAMPLE pe={pe} pc={pc:#x} x16={x16:#x} x30={x30:#x} \
-                             ttbr0={from:#x}->{to:#x}\n"
+                             root={from:#x}->{root:#x}->{next:#x} asid={}->{}->{} \
+                             region={region:#x}->{next_region:#x} at={at:#x}\n",
+                            asid(32),
+                            asid(16),
+                            asid(0),
                         ));
                     }
                 }
@@ -2883,7 +3084,7 @@ impl Heartbeat {
                 }
                 output::arguments(format_args!(
                     "PES SHARE ALIASES checks={} mismatches={} mapped={} owners={} \
-                     unshared={} shared_fetches={} made={} unindexed={} failed={}\n",
+                     unshared={} shared_fetches={} made={} unindexed={} failed={} gone={}\n",
                     share.checks,
                     share.mismatches,
                     share.mapped,
@@ -2893,6 +3094,7 @@ impl Heartbeat {
                     share.made,
                     share.unindexed,
                     share.failed,
+                    share.gone,
                 ));
             }
             // `--tlbi-keep on`: what keeping the contexts across those TLBIs

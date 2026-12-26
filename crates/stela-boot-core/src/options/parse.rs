@@ -39,6 +39,7 @@ impl ParseState<'_> {
             "--lid-sleep" => options.lid_sleep = true,
             "--brightness-keys" => options.brightness_keys = true,
             ACPI_HARDWARE => options.acpi_hardware = true,
+            NO_ACPI_HARDWARE => options.no_acpi_hardware = true,
             HOST_CORE => {
                 let on = match value() {
                     Some("on") => true,
@@ -78,6 +79,23 @@ impl ParseState<'_> {
                     return Err(Error::DuplicateI915Guc);
                 }
             }
+            INTEL_GPU_DRIVER => {
+                let choice = value()
+                    .and_then(crate::intel_driver::Choice::parse)
+                    .ok_or(Error::IntelGpuDriver)?;
+                if options.intel_gpu_driver.replace(choice).is_some() {
+                    return Err(Error::DuplicateIntelGpuDriver);
+                }
+            }
+            REFILL_CAP => {
+                let pages = value()
+                    .and_then(|word| word.parse::<usize>().ok())
+                    .filter(|pages| *pages <= REFILL_CAP_PAGES)
+                    .ok_or(Error::RefillCap)?;
+                if options.refill_cap.replace(pages).is_some() {
+                    return Err(Error::DuplicateRefillCap);
+                }
+            }
             TLBI_VERIFY_CHECK => flag(
                 &mut options.tlbi_verify_check,
                 Error::DuplicateTlbiVerifyCheck,
@@ -114,6 +132,8 @@ impl ParseState<'_> {
                     return Err(Error::DuplicateHostCursor);
                 }
             }
+            STORE_ESP => options.store_esp = true,
+            IO_CSTATES => options.io_cstates = true,
             "--lid" => {
                 if options.lid.is_some() {
                     return Err(Error::DuplicateLid);
@@ -163,12 +183,19 @@ impl ParseState<'_> {
                 options.hle_off = hle_routines(value().ok_or(Error::HleId)?)?;
             }
             "--cpu-balanced" => options.cpu_balanced = true,
+            "--no-cpu-balanced" => options.no_cpu_balanced = true,
             "--panel-backlight" => options.panel_backlight = true,
+            "--intel-wifi-wide" => options.intel_wifi_wide = true,
+            NO_INTEL_WIFI_WIDE => options.no_intel_wifi_wide = true,
+            INTEL_BLUETOOTH_ROM => options.intel_bluetooth_rom = true,
+            INTEL_WIFI_7000 => options.intel_wifi_7000 = true,
             MAINTENANCE_WRITE => options.maintenance_write = true,
             SINGLE_USER => options.single_user = true,
             SCANOUT_MIRROR => options.scanout_mirror = true,
+            GPU_ORDER_BLENDS => options.gpu_order_blends = true,
             GPU_STRICT_FAMILIES => options.gpu_strict_families = true,
             INTEL_CCS => options.intel_ccs = true,
+            NVME_APST_OFF => options.nvme_apst_off = true,
             PROBE_HOSTED_REIMS => options.probe_hosted_reims = true,
             HOSTED_REIMS_BASE => {
                 let base = number(value().ok_or(Error::MissingNumericValue)?)?;
@@ -250,13 +277,20 @@ impl ParseState<'_> {
             }
             DISPLAY_SIZE => {
                 let size = value().ok_or(Error::DisplaySize)?;
-                let (width, height) = size.split_once('x').ok_or(Error::DisplaySize)?;
-                let width = width.parse::<u32>().map_err(|_| Error::DisplaySize)?;
-                let height = height.parse::<u32>().map_err(|_| Error::DisplaySize)?;
-                if width == 0 || height == 0 {
-                    return Err(Error::DisplaySize);
-                }
-                options.display_size = Some((width, height));
+                // The last `--display-size` wins, `native` or a size.
+                options.display_size = match size == DISPLAY_SIZE_NATIVE {
+                    true => None,
+                    false => {
+                        let (width, height) = size.split_once('x').ok_or(Error::DisplaySize)?;
+                        let width = width.parse::<u32>().map_err(|_| Error::DisplaySize)?;
+                        let height = height.parse::<u32>().map_err(|_| Error::DisplaySize)?;
+                        if width == 0 || height == 0 {
+                            return Err(Error::DisplaySize);
+                        }
+                        Some((width, height))
+                    }
+                };
+                options.display_native = options.display_size.is_none();
             }
             "--restore-study" => options.restore = true,
             "--restore-source" => {
@@ -322,6 +356,16 @@ impl ParseState<'_> {
             "--survey" => options.survey = true,
             VERIFY_ON_READ => options.verify_on_read = true,
             UPDATE_RESTORE => options.update_restore = true,
+            // This release updates no macOS in place: a journal named by
+            // hand is not settled or written, and the boot goes on as if
+            // the option were absent. Its value is still read, so the
+            // option keeps its place on the line.
+            UNDO_JOURNAL => {
+                value()
+                    .ok_or(Error::MissingInstallSource)?
+                    .parse::<Guid>()
+                    .map_err(|_| Error::MissingInstallSource)?;
+            }
             "--development-restore" => options.development_restore = true,
             "--idle-skip" => options.idle_skip = true,
             NO_IBPB => options.no_ibpb = true,
@@ -344,6 +388,16 @@ impl ParseState<'_> {
             }
             BLUETOOTH_TRACE => options.bluetooth_trace = true,
             BLUETOOTH_LEND => options.bluetooth_lend = true,
+            WIFI_NATIVE => options.wifi_native = true,
+            WIFI_NATIVE_PORT => options.wifi_native_port = true,
+            NO_WIFI_NATIVE => options.no_wifi_native = true,
+            AUDIO => flag(&mut options.audio, Error::DuplicateAudio)?,
+            USB_AUDIO => flag(&mut options.usb_audio, Error::DuplicateUsbAudio)?,
+            NO_AUDIO => flag(&mut options.no_audio, Error::DuplicateNoAudio)?,
+            NO_BLUETOOTH_LEND => flag(
+                &mut options.no_bluetooth_lend,
+                Error::DuplicateNoBluetoothLend,
+            )?,
             "--usb-storage" => {
                 let serial = value().ok_or(Error::MissingUsbStorage)?;
                 if options.usb_storage.iter().any(|other| other == serial) {
@@ -352,6 +406,8 @@ impl ParseState<'_> {
                 options.usb_storage.push(String::from(serial));
             }
             "--guest-network" => options.guest_network = true,
+            IPHONE_TETHERING => options.iphone_tethering = true,
+            NO_IPHONE_TETHERING => options.no_iphone_tethering = true,
             BATTERY => {
                 if options.battery.replace(Battery::Host).is_some() {
                     return Err(Error::DuplicateBattery);

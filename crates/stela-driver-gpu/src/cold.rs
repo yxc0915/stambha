@@ -1,8 +1,9 @@
 //! GPU reset while the original configuration and DMA root stay owned: a
 //! function-local reset, else the kernel driver's own reset at its probe for
 //! a driver that takes the GPU from the firmware itself, else a Secondary
-//! Bus Reset of the GPU's own bus. Intel's integrated GPU gets none of the
-//! claim's: its driver takes it as firmware left it ([`Takeover::Driver`]).
+//! Bus Reset of the GPU's own bus. Intel's integrated GPU and AMD's Picasso
+//! get none of the claim's: their drivers take them as firmware left them
+//! ([`Takeover::Driver`]).
 use alloc::{boxed::Box, rc::Rc};
 use core::mem::ManuallyDrop;
 use stela_driver_base::{
@@ -85,6 +86,8 @@ pub enum Takeover {
     /// both take over the picture the firmware left in stolen memory. A
     /// Function Level Reset of the claim's left a Raptor Lake GPU whose
     /// registers all read 0xFFFFFFFF, so neither driver could start it.
+    /// AMD's Picasso too (`amdgpu::takeover`), which amdgpu then
+    /// takes as it takes an APU without a function-local reset.
     Driver,
 }
 
@@ -433,31 +436,39 @@ impl<P: Preparation, V: Views<P::Config>> Cold<P, V> {
     }
 }
 
-/// Why BAR 0 cannot be the register window nouveau maps.
+/// Why a GPU's register BAR cannot be the register window its driver maps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegisterBar {
-    /// BAR 0 decodes nothing: it reads as unimplemented.
+    /// The BAR decodes nothing: it reads as unimplemented.
     Absent,
-    /// BAR 0 is an I/O BAR.
+    /// The BAR is an I/O BAR.
     Io,
-    /// BAR 0 is prefetchable, where NVIDIA's register window is not.
+    /// An NVIDIA GPU's BAR 0 is prefetchable, where NVIDIA's register
+    /// window is not.
     Prefetchable,
-    /// BAR 0 is smaller than one page.
+    /// The BAR is smaller than one page.
     Small,
-    /// BAR 0 holds no address: firmware assigned it none, and nothing here
+    /// The BAR holds no address: firmware assigned it none, and nothing here
     /// assigns one as Linux's resource allocator would.
     Unassigned,
 }
 
-/// Check that BAR 0 is NVIDIA's register window: an assigned,
-/// non-prefetchable memory BAR of at least `page` bytes.
-pub fn register_bar(bar: Option<Bar>, page: u64) -> Result<(), RegisterBar> {
+/// PCI vendor ID of NVIDIA, whose register window is never prefetchable.
+const NVIDIA: u16 = 0x10de;
+
+/// Check that `bar` is the register window of a GPU from `vendor`: an
+/// assigned memory BAR of at least `page` bytes, non-prefetchable on an
+/// NVIDIA GPU. Intel's GTTMMADR from Meteor Lake on (Arc 7d55, Lunar Lake
+/// 64a0, Panther Lake b090) is a 64-bit prefetchable BAR 0, which Linux's
+/// xe maps uncached with `pci_iomap` as any other; the register mapping
+/// here is uncached whatever the BAR says.
+pub fn register_bar(bar: Option<Bar>, page: u64, vendor: u16) -> Result<(), RegisterBar> {
     match bar {
         None => Err(RegisterBar::Absent),
         Some(Bar::Io { .. }) => Err(RegisterBar::Io),
         Some(Bar::Memory {
             prefetchable: true, ..
-        }) => Err(RegisterBar::Prefetchable),
+        }) if vendor == NVIDIA => Err(RegisterBar::Prefetchable),
         Some(Bar::Memory { size, .. }) if size < page => Err(RegisterBar::Small),
         Some(Bar::Memory { address: 0, .. }) => Err(RegisterBar::Unassigned),
         Some(Bar::Memory { .. }) => Ok(()),

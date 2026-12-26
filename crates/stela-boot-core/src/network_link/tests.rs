@@ -238,24 +238,58 @@ fn a_keeper_failure_reaches_the_boot_with_the_name_hidden() {
 
 /// macOS's network takes an adapter with carrier first; with none, the
 /// configured Wi-Fi adapter, not an empty Ethernet port probed before it;
-/// without a configured network, the first adapter as before.
+/// with neither, an attached iPhone; without any of those, the first
+/// adapter as before.
 #[test]
 fn the_guest_takes_the_configured_wifi_over_an_empty_ethernet_port() {
     // Ethernet (no cable) then Wi-Fi, a network configured: Wi-Fi.
-    assert_eq!(guest_adapter(&[false, false], &[false, true], true), 1);
+    assert_eq!(
+        guest_adapter(&[false, false], &[false, true], &[false; 2], true),
+        1
+    );
     // No network configured: the first adapter, as before.
-    assert_eq!(guest_adapter(&[false, false], &[false, true], false), 0);
+    assert_eq!(
+        guest_adapter(&[false, false], &[false, true], &[false; 2], false),
+        0
+    );
     // A cable in the Ethernet port: carrier wins over Wi-Fi.
-    assert_eq!(guest_adapter(&[true, false], &[false, true], true), 0);
+    assert_eq!(
+        guest_adapter(&[true, false], &[false, true], &[false; 2], true),
+        0
+    );
     // Carrier on a later adapter wins over the configured Wi-Fi.
     assert_eq!(
-        guest_adapter(&[false, false, true], &[false, true, false], true),
+        guest_adapter(
+            &[false, false, true],
+            &[false, true, false],
+            &[false; 3],
+            true
+        ),
         2
     );
     // No Wi-Fi adapter at all: the first adapter.
-    assert_eq!(guest_adapter(&[false, false], &[false, false], true), 0);
+    assert_eq!(
+        guest_adapter(&[false, false], &[false, false], &[false; 2], true),
+        0
+    );
     // Wi-Fi alone: itself.
-    assert_eq!(guest_adapter(&[false], &[true], true), 0);
+    assert_eq!(guest_adapter(&[false], &[true], &[false], true), 0);
+    // No carrier and no configured Wi-Fi: the attached iPhone, even with
+    // its Hotspot still off (its carrier stays down until a transfer).
+    assert_eq!(
+        guest_adapter(&[false, false], &[false, false], &[false, true], false),
+        1
+    );
+    // A configured Wi-Fi chip still comes before the phone.
+    assert_eq!(
+        guest_adapter(&[false, false], &[true, false], &[false, true], true),
+        0
+    );
+    // No phone either: the first adapter.
+    assert_eq!(
+        guest_adapter(&[false, false], &[false, false], &[false; 2], false),
+        0
+    );
 }
 
 /// macOS's network leaves a host adapter without carrier for a spare that
@@ -310,18 +344,18 @@ fn the_guest_adapter_is_one_with_a_usable_station_address() {
     // A laptop's I219 with no cable and an AX200 whose firmware has not
     // named its address: the I219, where 0.6.1 took the AX200 and stopped.
     let (carriers, wireless) = ([false, false], [false, true]);
-    assert_eq!(guest_adapter(&carriers, &wireless, true), 1);
+    assert_eq!(guest_adapter(&carriers, &wireless, &[false; 2], true), 1);
     assert_eq!(
-        usable_guest_adapter(&carriers, &wireless, &[true, false], true),
+        usable_guest_adapter(&carriers, &wireless, &[false; 2], &[true, false], true),
         Some(0)
     );
     // With its address the Wi-Fi chip is taken, as before.
     assert_eq!(
-        usable_guest_adapter(&carriers, &wireless, &[true, true], true),
+        usable_guest_adapter(&carriers, &wireless, &[false; 2], &[true, true], true),
         Some(1)
     );
     assert_eq!(
-        usable_guest_adapter(&carriers, &wireless, &[true, true], false),
+        usable_guest_adapter(&carriers, &wireless, &[false; 2], &[true, true], false),
         Some(0)
     );
     // A carrier still comes first among the usable, and the indices are
@@ -329,6 +363,7 @@ fn the_guest_adapter_is_one_with_a_usable_station_address() {
     assert_eq!(
         usable_guest_adapter(
             &[true, false, true],
+            &[false; 3],
             &[false; 3],
             &[false, true, true],
             false
@@ -339,16 +374,29 @@ fn the_guest_adapter_is_one_with_a_usable_station_address() {
         usable_guest_adapter(
             &[false, false, false],
             &[false, true, true],
+            &[false; 3],
             &[true, false, true],
             true
         ),
         Some(2)
     );
+    // The phone's address is its own: with the first adapter's unusable,
+    // the iPhone is the one left, and without one none is.
     assert_eq!(
-        usable_guest_adapter(&carriers, &wireless, &[false, false], true),
+        usable_guest_adapter(
+            &[false, false],
+            &[false; 2],
+            &[false, true],
+            &[false, true],
+            false
+        ),
+        Some(1)
+    );
+    assert_eq!(
+        usable_guest_adapter(&carriers, &wireless, &[false; 2], &[false, false], true),
         None
     );
-    assert_eq!(usable_guest_adapter(&[], &[], &[], true), None);
+    assert_eq!(usable_guest_adapter(&[], &[], &[], &[], true), None);
 }
 
 /// An adapter that raises no receive signal (the I219 of a 0.6.1 log whose
@@ -398,4 +446,104 @@ fn a_signalling_adapter_is_moved_or_kept_as_its_driver_answers() {
         "GUEST NETWORK receive signal stays where host adapter 0000:02:00.0 RTL8168H/RTL8111H \
          XID 541's driver set it: the driver cannot move it to processor apic=0xc vector=0x63\n"
     );
+}
+
+/// With no network set, the choice waits for a slow wired link only where
+/// one that comes later would be lost.
+#[test]
+fn a_wired_link_is_waited_for_only_where_it_could_not_take_over_later() {
+    // An I219 with no link yet, then Wi-Fi.
+    assert!(wired_wait(&[false, false], &[false, true], &[false, false]));
+    // An RTL8168 takes over by itself.
+    assert!(!wired_wait(&[false, false], &[false, true], &[true, false]));
+    // A link is up; no Wi-Fi; Wi-Fi alone.
+    assert!(!wired_wait(&[true, false], &[false, true], &[false, false]));
+    assert!(!wired_wait(&[false], &[false], &[false]));
+    assert!(!wired_wait(&[false], &[true], &[false]));
+}
+
+/// A cable pulled gives macOS's network back to the Wi-Fi chip, which has
+/// no link until macOS joins; Wi-Fi without a link stays where it is.
+#[test]
+fn a_pulled_cable_gives_the_network_back_to_wifi() {
+    assert_eq!(wifi_home(3000, Some(1000), false, &[false, true]), Some(1));
+    assert_eq!(wifi_home(2999, Some(1000), false, &[true]), None);
+    assert_eq!(wifi_home(3000, None, false, &[true]), None, "link up");
+    assert_eq!(wifi_home(9000, Some(0), true, &[false]), None);
+    assert_eq!(wifi_home(9000, Some(0), false, &[false]), None);
+}
+
+/// GitHub #162: an install's Wi-Fi is polled as often as the guest's idle
+/// Wi-Fi is while nothing uses it, and a wired link only for its lease; a
+/// transfer's owner polls it itself.
+#[test]
+fn an_unused_wifi_link_is_polled_steadily() {
+    assert_eq!(keep_every_ms(true, false), 3);
+    assert_eq!(keep_every_ms(true, true), 100);
+    assert_eq!(keep_every_ms(false, false), 100);
+    assert_eq!(keep_every_ms(false, true), 100);
+}
+
+/// GitHub #162: a dropped Wi-Fi link gets its whole time to join again
+/// before the request's attempt counts, and each attempt gets it anew.
+#[test]
+fn a_request_waits_for_a_dropped_link_before_its_attempt_fails() {
+    let mut wait = LinkWait::default();
+    assert_eq!(wait.step(5, true, 45_000, Search::Idle), LinkStep::Go);
+    // Back after 9 s: the request goes, and nothing was looked for.
+    assert_eq!(
+        wait.step(1_000, false, 45_000, Search::Idle),
+        LinkStep::Wait
+    );
+    assert_eq!(
+        wait.step(9_999, false, 45_000, Search::Idle),
+        LinkStep::Wait
+    );
+    assert_eq!(wait.step(10_000, true, 45_000, Search::Idle), LinkStep::Go);
+    // Gone again, for good, with no other adapter: twice the same.
+    for start in [20_000, 80_000] {
+        let end = start + 45_000;
+        for now in [start, end - 1] {
+            assert_eq!(wait.step(now, false, 45_000, Search::Idle), LinkStep::Wait);
+        }
+        assert_eq!(
+            wait.step(end, false, 45_000, Search::Idle),
+            LinkStep::Search
+        );
+        assert_eq!(wait.step(end, false, 45_000, Search::Asked), LinkStep::Wait);
+        assert_eq!(
+            wait.step(end, false, 45_000, Search::Nowhere),
+            LinkStep::Fail
+        );
+    }
+    // A link that needs no wait (a wired one) is looked past at once.
+    let mut wired = LinkWait::default();
+    assert_eq!(wired.step(7, false, 0, Search::Idle), LinkStep::Search);
+    assert_eq!(wired.step(8, false, 0, Search::Nowhere), LinkStep::Fail);
+}
+
+/// Another adapter gets a wait of its own for its address, and one that
+/// never gets it ends the attempt: two dead adapters do not take turns
+/// without end.
+#[test]
+fn a_move_to_another_adapter_waits_once_more_and_then_fails() {
+    let mut wait = LinkWait::default();
+    assert_eq!(wait.step(0, false, 100, Search::Idle), LinkStep::Wait);
+    assert_eq!(wait.step(100, false, 100, Search::Idle), LinkStep::Search);
+    assert_eq!(wait.step(101, false, 500, Search::Found), LinkStep::Wait);
+    assert_eq!(wait.step(600, false, 500, Search::Idle), LinkStep::Wait);
+    assert_eq!(wait.step(601, false, 500, Search::Idle), LinkStep::Fail);
+    // The next attempt may move again.
+    assert_eq!(wait.step(700, false, 100, Search::Idle), LinkStep::Wait);
+    assert_eq!(wait.step(800, false, 100, Search::Idle), LinkStep::Search);
+    assert_eq!(wait.step(801, false, 100, Search::Found), LinkStep::Wait);
+    assert_eq!(wait.step(802, true, 100, Search::Idle), LinkStep::Go);
+}
+
+/// A link that ends every request is forgiven a few times, not forever.
+#[test]
+fn a_link_that_keeps_dropping_is_forgiven_three_times() {
+    let mut wait = LinkWait::default();
+    let forgiven: Vec<bool> = (0..5).map(|_| wait.forgive()).collect();
+    assert_eq!(forgiven, [true, true, true, false, false]);
 }

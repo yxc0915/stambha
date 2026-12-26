@@ -83,6 +83,51 @@ pub(super) unsafe fn in32(port: u16) -> u32 {
     value
 }
 
+/// The boot's line on what may raise an SMI on an Intel chipset, whose
+/// ACPI registers start at PM1a's event block. Where a timer of the
+/// firmware's raises them, also how long they take, against `tsc_hz`.
+pub(super) fn report_smi_sources(power: Option<&stela_runtime::pc::power::HostPower>, tsc_hz: u64) {
+    use stela_boot_core::smi;
+    let Some(event) = power.and_then(|power| power.pm1[0]).map(|pm1| pm1.event) else {
+        return;
+    };
+    // The block is 128-byte aligned on every such chipset, and an SMI count
+    // register is what tells an Intel processor here.
+    if event == 0 || event & 0x7f != 0 || host::pmu::smi_count().is_none() {
+        return;
+    }
+    // SAFETY: the chipset's SMI_EN and SMI_STS, inside the ACPI block the
+    // FADT names; a read has no effect.
+    let (enable, status) = unsafe {
+        (
+            in32(event + smi::ENABLE_OFFSET),
+            in32(event + smi::STATUS_OFFSET),
+        )
+    };
+    output::arguments(format_args!("{}", smi::sources_line(enable, status)));
+    if enable & 1 != 0 && enable & smi::TIMERS != 0 {
+        let mut held = smi::Held::default();
+        let mut last = (host::rdtsc(), host::pmu::smi_count().unwrap_or(0));
+        wait(tsc_hz, smi::TIMED_MS, || {
+            let look = (host::rdtsc(), host::pmu::smi_count().unwrap_or(last.1));
+            let count = smi::taken(last.1, look.1);
+            if count != 0 {
+                // The SMI came before this time was read, or between it and
+                // the counter: the next look's time bounds both.
+                let ticks = host::rdtsc() - last.0;
+                held.add(count, ticks);
+                last = (host::rdtsc(), look.1);
+            } else {
+                last = look;
+            }
+            false
+        });
+        if let Some(line) = held.line(smi::TIMED_MS, tsc_hz) {
+            output::arguments(format_args!("{line}"));
+        }
+    }
+}
+
 /// Spin until `done` or `milliseconds` pass.
 fn wait(tsc_hz: u64, milliseconds: u64, mut done: impl FnMut() -> bool) -> bool {
     let start = host::rdtsc();
@@ -364,7 +409,7 @@ impl HostPowerControl {
             output::fatal(reason);
         }
         output::arguments(format_args!("{}", crate::stop_record::return_at_restart()));
-        output::arguments(format_args!("STELA RESTART code={RESTART_CODE:#x}\n"));
+        output::arguments(format_args!("STAMBHA RESTART code={RESTART_CODE:#x}\n"));
         output::close_logs();
         self.disks.shutdown(false);
         output::debug_exit(RESTART_CODE);
@@ -401,7 +446,7 @@ impl HostPowerControl {
 
     /// Power the host machine off.
     pub fn power_off(&self) -> ! {
-        output::arguments(format_args!("STELA POWER-OFF code={POWER_OFF_CODE:#x}\n"));
+        output::arguments(format_args!("STAMBHA POWER-OFF code={POWER_OFF_CODE:#x}\n"));
         output::close_logs();
         self.disks.shutdown(true);
         output::debug_exit(POWER_OFF_CODE);

@@ -14,15 +14,19 @@ pub fn reason(vendor: u16, device: u16) -> Option<&'static str> {
         (0x8086, 0x24f3 | 0x24f4 | 0x24f5 | 0x24f6 | 0x24fb | 0x24fd) => {
             "Intel Wireless 8000 series or 3168 (Linux iwlwifi): this generation has no driver here"
         }
-        (0x8086, 0x08b1..=0x08b4 | 0x095a | 0x095b | 0x3165 | 0x3166) => {
+        // Its driver, `intel::gen1`, runs a station once asked for.
+        (0x8086, 0x3165 | 0x3166) if super::intel::gen1::enabled() => return None,
+        (0x8086, 0x3165 | 0x3166) => {
+            "Intel Wireless-AC 3165 (Linux iwlwifi): its driver is experimental and off unless --intel-wifi-7000 is given"
+        }
+        (0x8086, 0x08b1..=0x08b4 | 0x095a | 0x095b) => {
             "Intel Wireless 7000 series (Linux iwlwifi): this generation has no driver here"
         }
         // iwlwifi, DVM op mode.
         (0x8086, 0x0082..=0x0091 | 0x0885..=0x0897 | 0x08ae | 0x08af | 0x422b..=0x423d) => {
             "Intel WiFi Link or Centrino 1000-6000 series (Linux iwlwifi): no driver here"
         }
-        // mt7921e. MT7921 and MT7922 run a station here.
-        (0x14c3, 0x7920) => "MediaTek MT7920 (Linux mt7921e): no driver here",
+        // mt7921e's MT7902, MT7920, MT7921 and MT7922 run a station here.
         (0x14c3, 0x7906 | 0x790a | 0x7915 | 0x7916) => {
             "MediaTek MT7915 or MT7916 (Linux mt7915e): no driver here"
         }
@@ -35,15 +39,12 @@ pub fn reason(vendor: u16, device: u16) -> Option<&'static str> {
         (0x14c3, 0x7603 | 0x7602 | 0x7612 | 0x7662 | 0x7610 | 0x7630 | 0x7650) => {
             "MediaTek MT76x0, MT76x2 or MT7603 (Linux mt76): no driver here"
         }
-        // rtw88 and rtw89. RTL8822CE, RTL8821CE and RTL8852CE run a station
-        // here.
+        // rtw88 and rtw89. RTL8822CE, RTL8821CE, RTL8852CE and RTL8852BE
+        // (10ec:b852 and 10ec:b85b, experimental) run a station here.
         (0x10ec, 0xb822) => "Realtek RTL8822BE (Linux rtw88_8822be): no driver here",
         (0x10ec, 0xd723) => "Realtek RTL8723DE (Linux rtw88_8723de): no driver here",
         (0x10ec, 0x8813) => "Realtek RTL8814AE (Linux rtw88_8814ae): no driver here",
         (0x10ec, 0x8852 | 0xa85a) => "Realtek RTL8852AE (Linux rtw89_8852ae): no driver here",
-        (0x10ec, 0xb852 | 0xb85b) => {
-            "Realtek RTL8852BE (Linux rtw89_8852be): firmware is parsed but no station driver here"
-        }
         (0x10ec, 0xb520) => "Realtek RTL8852BE-VT (Linux rtw89_8852bte): no driver here",
         (0x10ec, 0xb851) => "Realtek RTL8851BE (Linux rtw89_8851be): no driver here",
         (0x10ec, 0x8922 | 0x892b) => "Realtek RTL8922AE (Linux rtw89_8922ae): no driver here",
@@ -78,7 +79,6 @@ pub fn reason(vendor: u16, device: u16) -> Option<&'static str> {
             0x4354
             | 0x4355
             | 0x4365
-            | 0x43a3
             | 0x43ba..=0x43bc
             | 0x43c3..=0x43c5
             | 0x43ca..=0x43cc
@@ -168,6 +168,9 @@ mod tests {
             (0x8086, 0x2725),
             (0x8086, 0x51f0),
             (0x8086, 0x272b),
+            (0x14c3, 0x7920),
+            (0x10ec, 0xb852),
+            (0x10ec, 0xb85b),
         ] {
             assert_eq!(reason(vendor, device), None, "{vendor:04x}:{device:04x}");
         }
@@ -179,9 +182,9 @@ mod tests {
         for (vendor, device, driver) in [
             (0x8086, 0x9df0, "iwlwifi"),
             (0x8086, 0x24fd, "iwlwifi"),
-            (0x14c3, 0x7920, "mt7921e"),
             (0x14c3, 0x7990, "mt7996e"),
-            (0x10ec, 0xb852, "rtw89_8852be"),
+            (0x10ec, 0xb520, "rtw89_8852bte"),
+            (0x10ec, 0xb851, "rtw89_8851be"),
             (0x10ec, 0xb822, "rtw88_8822be"),
             (0x17cb, 0x1103, "ath11k_pci"),
             (0x17cb, 0x1109, "ath12k"),

@@ -2,12 +2,15 @@
 //! Network/cache policy stays in the CLI; the loader validates pins/packages.
 mod nvidia;
 
+use crate::progress::Phase;
 use anyhow::{Context, Result, ensure};
 use reqwest::{blocking::Client, header, redirect::Policy};
 use std::{
+    cell::RefCell,
     fs::{self, File},
     io::{self, IsTerminal, Read, Write},
     path::Path,
+    rc::Rc,
     time::Duration,
 };
 use stela_drivers::firmware::{Requirement, Target};
@@ -51,7 +54,10 @@ const RESUME_PAUSE: Duration = Duration::from_secs(1);
 /// How long a download may go without a byte. There is no limit on the
 /// whole transfer: a GPU's 64 MB firmware takes many minutes on a slow
 /// network.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a connection may take to be made. With [`ATTEMPTS`] requests a
+/// source that a network blocks is given up in under a minute.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How one request to a source ended, when it brought no file.
 enum Answer {
@@ -60,6 +66,9 @@ enum Answer {
     Busy(Option<Duration>, String),
     /// A failure the same request may not meet again.
     Transient(String),
+    /// A transient failure before any answer: the connection could not be
+    /// made, or the request went unanswered.
+    Unreached(String),
     /// The connection ended inside the file; whether it brought bytes the
     /// part kept so far lacked.
     Cut(String, bool),
@@ -117,6 +126,7 @@ fn mib(bytes: usize) -> String {
 /// for the next request.
 fn request(
     client: &Client,
+    sources: &Sources,
     url: &str,
     artifact: &Artifact,
     slice: Option<(u64, u64)>,
@@ -137,7 +147,7 @@ fn request(
     let mut response = match get.send() {
         Ok(response) => response,
         Err(error) if crate::net::transient(&error) => {
-            return Err(Answer::Transient(crate::net::explain(&error)));
+            return Err(Answer::Unreached(crate::net::explain(&error)));
         }
         Err(error) => return Err(Answer::Final(crate::net::explain(&error))),
     };
@@ -203,11 +213,14 @@ fn request(
         part.clear();
         return Err(Answer::Final("sent a length other than the pin's".into()));
     }
-    let cut = response
-        .by_ref()
-        .take(remaining + 1)
-        .read_to_end(part)
-        .err();
+    let cut = Counted {
+        inner: response.by_ref().take(remaining + 1),
+        got: start as u64,
+        length,
+        sources,
+    }
+    .read_to_end(part)
+    .err();
     if let Some(error) = cut.as_ref().map(transfer_error).or_else(|| {
         (part.len() < artifact.length).then(|| "the server closed the connection".to_owned())
     }) {
@@ -238,14 +251,99 @@ fn host_of(url: &str) -> &str {
         .unwrap_or(url)
 }
 
-fn download(client: &Client, artifact: &Artifact) -> Result<Vec<u8>> {
-    if let Some(bytes) = nvidia::carried(artifact) {
+/// What one run learned about the sources: the hosts it could not reach at
+/// all or that sent nothing of a file, which later files ask last instead of
+/// first, and the notes it has already printed, each printed once.
+#[derive(Default)]
+struct Sources {
+    unreachable: RefCell<Vec<String>>,
+    told: RefCell<Vec<String>>,
+    /// The progress line that shows the file under way, and the bytes that
+    /// file counts for there.
+    shown: RefCell<Option<(Rc<Phase>, u64)>>,
+}
+
+/// The rest of a file from `inner`, its bytes shown as they arrive: a GPU's
+/// firmware is up to 64 MB in one file, and a line that counted whole files
+/// only stood still, at 0% for the first, as long as one took.
+struct Counted<'a, R> {
+    inner: R,
+    got: u64,
+    length: u64,
+    sources: &'a Sources,
+}
+
+impl<R: Read> Read for Counted<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        if count > 0 {
+            self.got += count as u64;
+            self.sources.got(self.got, self.length);
+        }
+        Ok(count)
+    }
+}
+
+impl Sources {
+    fn unreachable(&self, host: &str) -> bool {
+        self.unreachable.borrow().iter().any(|seen| seen == host)
+    }
+
+    /// `got` of the `length` bytes the file under way has as it is sent,
+    /// which an unpacked image is larger than, have arrived.
+    fn got(&self, got: u64, length: u64) {
+        if let Some((phase, counts)) = &*self.shown.borrow() {
+            phase.waits(None);
+            let share = u128::from(*counts) * u128::from(got.min(length));
+            phase.within((share / u128::from(length.max(1))) as u64);
+        }
+    }
+
+    /// `host` sent nothing and is asked again.
+    fn waits_for(&self, host: &str) {
+        if let Some((phase, _)) = &*self.shown.borrow() {
+            phase.waits(Some(&format!("{host} does not answer, trying again")));
+        }
+    }
+
+    /// Print `note` unless this run printed it already.
+    fn tell(&self, note: String) {
+        let mut told = self.told.borrow_mut();
+        if !told.contains(&note) {
+            eprintln!("{note}");
+            told.push(note);
+        }
+    }
+}
+
+/// The exact bytes of a file the CLI carries, which needs no download:
+/// NVIDIA's driver licence ([`nvidia::carried`]), and the wireless regulatory
+/// database with its signature and licence (ISC, 8 KB in all). Their only
+/// source is git.kernel.org, whose web pages answer 403 to whole networks it
+/// sees crawlers on, and without them no stick could be made there.
+fn carried(artifact: &Artifact) -> Option<&'static [u8]> {
+    if artifact.source != recipes::WIRELESS_REGDB
+        || artifact.revision != recipes::WIRELESS_REGDB_REVISION
+    {
+        return nvidia::carried(artifact);
+    }
+    match artifact.member {
+        "regulatory.db" => Some(include_bytes!("firmware/regdb/regulatory.db")),
+        "regulatory.db.p7s" => Some(include_bytes!("firmware/regdb/regulatory.db.p7s")),
+        "LICENSE" => Some(include_bytes!("firmware/regdb/LICENSE")),
+        _ => None,
+    }
+}
+
+fn download(client: &Client, sources: &Sources, artifact: &Artifact) -> Result<Vec<u8>> {
+    if let Some(bytes) = carried(artifact) {
         artifact.verify(bytes)?;
         return Ok(bytes.to_vec());
     }
     if let Some(spec) = nvidia::spec(artifact) {
         let wire = download_slice(
             client,
+            sources,
             spec.wire,
             spec.slice,
             &spec.wire.urls(),
@@ -263,26 +361,38 @@ fn download(client: &Client, artifact: &Artifact) -> Result<Vec<u8>> {
             })?;
         return Ok(bytes);
     }
-    download_from(client, artifact, &artifact.urls(), &mut std::thread::sleep)
+    download_slice(
+        client,
+        sources,
+        artifact,
+        None,
+        &artifact.urls(),
+        &mut std::thread::sleep,
+    )
 }
 
+/// [`download_slice`] of a whole file, in a run of its own.
+#[cfg(test)]
 fn download_from(
     client: &Client,
     artifact: &Artifact,
     urls: &[String],
     sleep: &mut dyn FnMut(Duration),
 ) -> Result<Vec<u8>> {
-    download_slice(client, artifact, None, urls, sleep)
+    download_slice(client, &Sources::default(), artifact, None, urls, sleep)
 }
 
 /// Download `artifact` from the first of `urls` that sends its pinned
 /// bytes. A connection cut inside the file goes on from where it stopped,
 /// up to [`RESUMES`] times. A source that is busy waits only within
 /// [`WAIT_BUDGET`]; past it, or after [`ATTEMPTS`] requests that bring
-/// nothing, the next source is asked at once. The error names the file and
-/// what each source answered.
+/// nothing, the next source is asked at once. A host `sources` could not
+/// reach earlier in the run, or that sent nothing of a file, is asked last.
+/// Moving on prints one calm note per host and run; the error names the file
+/// and what each source answered.
 fn download_slice(
     client: &Client,
+    sources: &Sources,
     artifact: &Artifact,
     slice: Option<(u64, u64)>,
     urls: &[String],
@@ -291,17 +401,32 @@ fn download_slice(
     let mut waited = Duration::ZERO;
     let mut answers = Vec::new();
     let mut all_gone = !urls.is_empty();
-    for url in urls {
+    let mut none_reached = !urls.is_empty();
+    let (reachable, unreachable): (Vec<&String>, Vec<&String>) = urls
+        .iter()
+        .partition(|url| !sources.unreachable(host_of(url)));
+    let order: Vec<&String> = reachable.into_iter().chain(unreachable).collect();
+    for (index, url) in order.iter().enumerate() {
         let host = host_of(url);
         let mut part = Vec::with_capacity(artifact.length);
         let mut backoff = Duration::from_secs(1);
         let mut attempt = 1;
         let mut resumes = 0;
         let mut gone = false;
+        let mut reached = false;
+        // It gave a status, or bytes of the file: not a transfer that
+        // started and brought nothing.
+        let mut useful = false;
         let last = loop {
-            let pause = match request(client, url, artifact, slice, &mut part) {
+            let answer = match request(client, sources, url, artifact, slice, &mut part) {
                 Ok(()) => return Ok(part),
-                Err(Answer::Cut(what, true)) if resumes < RESUMES => {
+                Err(answer) => answer,
+            };
+            reached |= !matches!(answer, Answer::Unreached(_));
+            let nothing = matches!(answer, Answer::Unreached(_) | Answer::Cut(_, false));
+            useful |= !nothing;
+            let pause = match answer {
+                Answer::Cut(what, true) if resumes < RESUMES => {
                     eprintln!(
                         "note: {} from {host}: {what}; going on from there in {} s",
                         artifact.member,
@@ -311,26 +436,26 @@ fn download_slice(
                     resumes += 1;
                     continue;
                 }
-                Err(Answer::Busy(Some(after), what)) => (Some(after), what),
-                Err(Answer::Busy(None, what) | Answer::Transient(what) | Answer::Cut(what, _)) => {
-                    (Some(backoff), what)
-                }
-                Err(Answer::Final(what)) => (None, what),
-                Err(Answer::Gone(what)) => {
+                Answer::Busy(Some(after), what) => (Some(after), what),
+                Answer::Busy(None, what)
+                | Answer::Transient(what)
+                | Answer::Unreached(what)
+                | Answer::Cut(what, _) => (Some(backoff), what),
+                Answer::Final(what) => (None, what),
+                Answer::Gone(what) => {
                     gone = true;
                     (None, what)
                 }
             };
             match pause {
-                (Some(pause), what)
+                // Quietly: the error names the answer if no source sends it.
+                (Some(pause), _)
                     if attempt < ATTEMPTS
                         && waited.checked_add(pause).is_some_and(|w| w <= WAIT_BUDGET) =>
                 {
-                    eprintln!(
-                        "note: {} from {host}: {what}; asking again in {} s",
-                        artifact.member,
-                        pause.as_secs().max(1)
-                    );
+                    if nothing {
+                        sources.waits_for(host);
+                    }
                     sleep(pause);
                     waited += pause;
                     backoff *= 2;
@@ -339,11 +464,22 @@ fn download_slice(
                 (_, what) => break what,
             }
         };
-        if urls.len() > 1 {
-            eprintln!("note: {} from {host}: {last}", artifact.member);
+        if !useful && !sources.unreachable(host) {
+            sources.unreachable.borrow_mut().push(host.to_owned());
+        }
+        if let Some(next) = order.get(index + 1).map(|url| host_of(url)) {
+            sources.tell(if reached {
+                format!("note: {host} {last}; downloading firmware from {next} instead")
+            } else {
+                format!(
+                    "note: {host} is not reachable from this network; downloading firmware from \
+                     {next} instead"
+                )
+            });
         }
         answers.push(format!("{host} {last}"));
         all_gone &= gone;
+        none_reached &= !reached;
     }
     anyhow::bail!(
         "cannot download {}: {}{}",
@@ -352,20 +488,28 @@ fn download_slice(
         if all_gone {
             ". The file has moved or changed where it is published, so this Stambha cannot get \
              it; a newer Stambha can"
+        } else if none_reached {
+            ". This network does not let Stambha reach these servers. Try another network, such \
+             as a phone's hotspot"
         } else {
             ""
         }
     )
 }
 
-fn cached(client: &Client, directory: &Path, artifact: &Artifact) -> Result<Vec<u8>> {
+fn cached(
+    client: &Client,
+    sources: &Sources,
+    directory: &Path,
+    artifact: &Artifact,
+) -> Result<Vec<u8>> {
     let path = directory.join(artifact.sha256);
     match fs::symlink_metadata(&path) {
         Ok(_) => return read_cached(&path, artifact),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let bytes = download(client, artifact)?;
+    let bytes = download(client, sources, artifact)?;
     store(directory, artifact, &bytes)
 }
 
@@ -417,10 +561,10 @@ pub(super) fn bundle_summary() -> String {
 #[cfg(test)]
 pub(super) const BUILT_BUNDLE: (usize, &str) =
     match (cfg!(feature = "amdgpu-port"), cfg!(feature = "intel-port")) {
-        (true, true) => (471, "246.6"),
-        (true, false) => (444, "241.1"),
-        (false, true) => (122, "186.0"),
-        (false, false) => (95, "180.5"),
+        (true, true) => (508, "266.3"),
+        (true, false) => (481, "260.9"),
+        (false, true) => (159, "205.8"),
+        (false, false) => (132, "200.3"),
     };
 
 /// Download every file of the complete bundle that neither the cache nor
@@ -433,26 +577,37 @@ pub(super) fn prefetch_bundle(mount_image: &[u8], volume: Option<&Path>) -> Resu
         return Ok(());
     }
     let client = client()?;
+    let sources = Sources::default();
     prefetch(
         &bundle::complete(),
         &super::cache_dir().join("firmware"),
         volume
             .map(|volume| volume.join(bundle::DIRECTORY))
             .as_deref(),
-        &mut |artifact| download(&client, artifact),
+        &mut |artifact, phase| {
+            *sources.shown.borrow_mut() = Some((phase.clone(), artifact.length as u64));
+            let bytes = download(&client, &sources, artifact);
+            *sources.shown.borrow_mut() = None;
+            phase.waits(None);
+            bytes
+        },
     )
     .context("the firmware bundle could not be downloaded, so the stick was left as it was")?;
     Ok(())
 }
 
-/// [`prefetch_bundle`] of `files` into `cache` through `download`; the
-/// files `on_stick` already holds by hash are not downloaded. Returns how
-/// many files were downloaded.
+/// Downloads one file, showing its bytes on the progress line it is given.
+type Download<'a> = dyn FnMut(&Artifact, &Rc<Phase>) -> Result<Vec<u8>> + 'a;
+
+/// [`prefetch_bundle`] of `files` into `cache` through `download`, which is
+/// given the progress line to show the file under way on; the files
+/// `on_stick` already holds by hash are not downloaded. Returns how many
+/// files were downloaded.
 fn prefetch(
     files: &[(&Artifact, &Artifact)],
     cache: &Path,
     on_stick: Option<&Path>,
-    download: &mut dyn FnMut(&Artifact) -> Result<Vec<u8>>,
+    download: &mut Download<'_>,
 ) -> Result<usize> {
     let mut wanted: Vec<(&Artifact, String)> = Vec::new();
     for (object, notice) in files {
@@ -486,13 +641,15 @@ fn prefetch(
             bytes as f64 / MIB as f64
         );
     }
-    let progress = crate::progress::Phase::bytes("Downloading firmware", bytes as u64);
+    let progress = Rc::new(Phase::bytes("Downloading firmware", bytes as u64));
     for (artifact, _) in &wanted {
-        let bytes = download(artifact)?;
+        let bytes = download(artifact, &progress)?;
         store(cache, artifact, &bytes)?;
         progress.advance(artifact.length as u64);
     }
-    progress.finish();
+    if let Some(progress) = Rc::into_inner(progress) {
+        progress.finish();
+    }
     if plain {
         eprintln!("Firmware downloaded");
     }
@@ -780,7 +937,7 @@ pub(super) fn bundle_status(volume: &Path) -> std::result::Result<String, String
 fn client() -> Result<Client> {
     Ok(Client::builder()
         .user_agent(concat!("stela/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(30))
+        .connect_timeout(CONNECT_TIMEOUT)
         // The blocking client applies this to each read, not the transfer.
         .timeout(IDLE_TIMEOUT)
         .redirect(Policy::none())
@@ -855,9 +1012,13 @@ impl Requested {
         }
         for request in &self.unpinned {
             lines.push(format!(
-                "the last boot asked for {}, which Stambha has no pinned source for; the device \
-                 stays off",
-                describe(request)
+                "the last boot asked for {}, which Stambha has no pinned source for; {}",
+                describe(request),
+                if request.optional() {
+                    "it is optional, and the device runs without it"
+                } else {
+                    "the device stays off"
+                }
             ));
         }
         lines
@@ -1018,8 +1179,9 @@ fn publish_plan(
         return Ok(report);
     }
     let client = client()?;
+    let sources = Sources::default();
     let package = plan.package(|artifact| {
-        cached(&client, cache, artifact)
+        cached(&client, &sources, cache, artifact)
             .map_err(|e| host_firmware::Error(format!("firmware provisioning: {e:#}")))
     })?;
     package.check_mount(mount_image)?;
@@ -1279,7 +1441,7 @@ mod tests {
         let before = snapshot(&volume);
         let asked = std::cell::RefCell::new(Vec::new());
         let fail_on = std::cell::Cell::new(Some(b.sha256));
-        let mut download = |artifact: &Artifact| -> Result<Vec<u8>> {
+        let mut download = |artifact: &Artifact, _: &Rc<Phase>| -> Result<Vec<u8>> {
             asked.borrow_mut().push(artifact.member);
             if fail_on.get() == Some(artifact.sha256) {
                 anyhow::bail!("cannot download {}: every source refused", artifact.member);
@@ -1489,6 +1651,26 @@ mod tests {
         }
     }
     #[test]
+    fn the_regulatory_database_is_carried_with_its_pinned_bytes() {
+        for recipe in recipes::REGULATORY {
+            for artifact in [&recipe.image, recipe.license] {
+                let bytes = carried(artifact).unwrap_or_else(|| panic!("{}", artifact.member));
+                artifact.verify(bytes).unwrap();
+                assert_eq!(
+                    download(&client(), &Sources::default(), artifact).unwrap(),
+                    bytes
+                );
+            }
+        }
+        // Another revision's file is not the one carried.
+        let other = Artifact {
+            revision: "another",
+            ..recipes::REGULATORY[0].image
+        };
+        assert!(carried(&other).is_none());
+    }
+
+    #[test]
     fn dry_run_plans_pins_without_cache_or_destination_writes() {
         let dir = tempfile::tempdir().unwrap();
         let inventory = dir.path().join("requests.json");
@@ -1672,6 +1854,151 @@ mod tests {
         );
     }
 
+    /// A URL on localhost where nothing listens: every request is refused.
+    /// Port 1 is privileged and no test binds it, so it stays closed.
+    fn dead() -> String {
+        "http://127.0.0.1:1/one.bin".to_owned()
+    }
+
+    #[test]
+    fn an_unreachable_source_is_one_note_and_later_files_go_to_the_mirror() {
+        let dead = dead();
+        let (mirror, server) = source(vec![OK, OK]);
+        let urls = [dead.clone(), mirror.clone()];
+        let sources = Sources::default();
+        let mut slept = Vec::new();
+        let bytes = download_slice(&client(), &sources, &ABC, None, &urls, &mut |d| {
+            slept.push(d)
+        })
+        .unwrap();
+        assert_eq!(bytes, b"abc");
+        // The same requests and pauses as before; only the notes changed.
+        assert_eq!(slept, [Duration::from_secs(1), Duration::from_secs(2)]);
+        assert_eq!(
+            *sources.told.borrow(),
+            [format!(
+                "note: {} is not reachable from this network; downloading firmware from {} \
+                 instead",
+                host_of(&dead),
+                host_of(&mirror)
+            )]
+        );
+        // The next file goes to the mirror at once, without a new note.
+        slept.clear();
+        let bytes = download_slice(&client(), &sources, &ABC, None, &urls, &mut |d| {
+            slept.push(d)
+        })
+        .unwrap();
+        assert_eq!(bytes, b"abc");
+        assert!(slept.is_empty(), "{slept:?}");
+        assert_eq!(sources.told.borrow().len(), 1);
+        assert_eq!(server.join().unwrap(), 2);
+    }
+
+    #[test]
+    fn an_unreachable_source_is_still_asked_when_the_mirror_fails() {
+        let dead = dead();
+        let sources = Sources::default();
+        sources
+            .unreachable
+            .borrow_mut()
+            .push(host_of(&dead).to_owned());
+        let (mirror, server) = source(vec![GONE]);
+        let mut slept = Vec::new();
+        let error = download_slice(
+            &client(),
+            &sources,
+            &ABC,
+            None,
+            &[dead.clone(), mirror.clone()],
+            &mut |d| slept.push(d),
+        )
+        .unwrap_err()
+        .to_string();
+        // Every source's answer, the mirror's first as it was asked first.
+        let gone = format!(
+            "{} answered 404 Not Found; {}",
+            host_of(&mirror),
+            host_of(&dead)
+        );
+        assert!(
+            error.starts_with(&format!("cannot download one.bin: {gone}")),
+            "{error}"
+        );
+        assert!(!error.contains("moved or changed"), "{error}");
+        assert_eq!(slept, [Duration::from_secs(1), Duration::from_secs(2)]);
+        assert_eq!(server.join().unwrap(), 1);
+        // The mirror's answer is noted; the last source's is the error's.
+        assert_eq!(
+            *sources.told.borrow(),
+            [format!(
+                "note: {} answered 404 Not Found; downloading firmware from {} instead",
+                host_of(&mirror),
+                host_of(&dead)
+            )]
+        );
+    }
+
+    /// A server that answers and then sends nothing was asked first for
+    /// every file of the bundle, each a wait of its own.
+    #[test]
+    fn a_source_that_sends_nothing_is_asked_last_for_the_files_after() {
+        const EMPTY: &str = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n";
+        let (first, first_server) = source(vec![EMPTY, EMPTY, EMPTY]);
+        let (second, second_server) = source(vec![OK, OK]);
+        let urls = [first.clone(), second];
+        let sources = Sources::default();
+        for _ in 0..2 {
+            let bytes =
+                download_slice(&client(), &sources, &ABC, None, &urls, &mut |_| {}).unwrap();
+            assert_eq!(bytes, b"abc");
+        }
+        assert_eq!(first_server.join().unwrap(), 3);
+        assert_eq!(second_server.join().unwrap(), 2);
+        assert_eq!(*sources.unreachable.borrow(), [host_of(&first)]);
+    }
+
+    #[test]
+    fn when_no_source_can_be_reached_the_error_says_to_try_another_network() {
+        let error = download_from(&client(), &ABC, &[dead()], &mut |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("cannot download one.bin: 127.0.0.1:1 "),
+            "{error}"
+        );
+        assert!(error.ends_with("such as a phone's hotspot"), "{error}");
+    }
+
+    #[test]
+    fn a_source_that_answers_is_asked_first_again_and_noted_once() {
+        let (first, first_server) = source(vec![DOWN, DOWN, DOWN, DOWN, DOWN, DOWN]);
+        let (second, second_server) = source(vec![OK, OK]);
+        let urls = [first.clone(), second];
+        let sources = Sources::default();
+        for _ in 0..2 {
+            let mut slept = Vec::new();
+            let bytes = download_slice(&client(), &sources, &ABC, None, &urls, &mut |d| {
+                slept.push(d)
+            })
+            .unwrap();
+            assert_eq!(bytes, b"abc");
+            assert_eq!(slept, [Duration::from_secs(1), Duration::from_secs(2)]);
+        }
+        assert_eq!(first_server.join().unwrap(), 6);
+        assert_eq!(second_server.join().unwrap(), 2);
+        assert!(sources.unreachable.borrow().is_empty());
+        let told = sources.told.borrow();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0].starts_with(&format!(
+                "note: {} answered 503 Service Unavailable; downloading firmware from ",
+                host_of(&first)
+            )),
+            "{told:?}"
+        );
+    }
+
     /// A source on localhost that answers each request with the pieces of
     /// one of `responses`, `pause` apart, then closes; its URL, and the
     /// head of each request it served.
@@ -1729,6 +2056,7 @@ mod tests {
         let mut slept = Vec::new();
         let error = download_slice(
             &client(),
+            &Sources::default(),
             &ABC,
             Some((100, 500)),
             &[first, second],
@@ -1751,9 +2079,16 @@ mod tests {
         assert_eq!(second_server.join().unwrap(), 1);
         // A server that ignores the range is not read: 376 MB for 52 MB.
         let (url, server) = source(vec![OK]);
-        let error = download_slice(&client(), &ABC, Some((100, 500)), &[url], &mut |_| {})
-            .unwrap_err()
-            .to_string();
+        let error = download_slice(
+            &client(),
+            &Sources::default(),
+            &ABC,
+            Some((100, 500)),
+            &[url],
+            &mut |_| {},
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             error.contains("sent the whole file, not the part of it asked for"),
             "{error}"
@@ -1785,7 +2120,10 @@ mod tests {
         assert!(carried.starts_with(b"NVIDIA Driver License Agreement"));
         // The CLI serves it without a network.
         let client = super::client().unwrap();
-        assert_eq!(download(&client, gsp.license).unwrap(), carried);
+        assert_eq!(
+            download(&client, &Sources::default(), gsp.license).unwrap(),
+            carried
+        );
     }
 
     #[test]
@@ -1794,9 +2132,14 @@ mod tests {
         let rest = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 102-102/500\r\nContent-Length: 1\r\nConnection: close\r\n\r\nc";
         let (url, server) = scripted(vec![vec![cut], vec![rest]], Duration::ZERO);
         let mut slept = Vec::new();
-        let bytes = download_slice(&client(), &ABC, Some((100, 500)), &[url], &mut |d| {
-            slept.push(d)
-        })
+        let bytes = download_slice(
+            &client(),
+            &Sources::default(),
+            &ABC,
+            Some((100, 500)),
+            &[url],
+            &mut |d| slept.push(d),
+        )
         .unwrap();
         assert_eq!(bytes, b"abc");
         assert_eq!(slept, [RESUME_PAUSE]);
@@ -2121,11 +2464,12 @@ mod tests {
             .filter(|(object, _)| recipes::nvidia_gsp(object).is_some())
             .collect();
         assert_eq!(gb20x.len(), 3);
+        let sources = Sources::default();
         for artifact in gb20x
             .into_iter()
             .flat_map(|(object, notice)| [object, notice])
         {
-            let bytes = download(&http, artifact).unwrap();
+            let bytes = download(&http, &sources, artifact).unwrap();
             artifact.verify(&bytes).unwrap();
         }
     }

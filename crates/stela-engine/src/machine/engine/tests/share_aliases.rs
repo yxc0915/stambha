@@ -5,6 +5,8 @@
 //! run that ends in shared code at another page base names that page's
 //! alias. Off, each VA compiles its own (`shared_code.rs`).
 
+use super::super::board;
+use super::super::parallel::{Hub, Kick};
 use super::*;
 
 const PAGE: u64 = 0x1000;
@@ -292,31 +294,112 @@ fn shared_block_same_page_exit_to_unshared_target_settles_through_relative_tail(
     assert!(!machine.link(alias, MOVED + 0x10, ExitKind::Direct));
 }
 
-#[test]
-fn shared_block_handles_concurrently_retired_owner_via_ephemeral_alias() {
+struct NoKick;
+impl Kick for NoKick {
+    fn kick(&self, _pe: usize) {}
+}
+
+/// [`two_mappings`], sharing, as PE 0 of a board of two PEs whose code goes
+/// to a ring over `memory`.
+fn board_of_two(memory: &mut [u8]) -> (Machine<FakeHost, NoDevices>, Arc<Hub>) {
     let mut machine = two_mappings(true);
-    let owners = fetch_all(&mut machine, BASE);
-    let owner = owners[0];
-    let expected_rows: Vec<u64> = row_pcs(&machine, owner)
+    let address = memory.as_mut_ptr() as usize;
+    machine.code = Arc::new(board::Code::new(
+        board::slot_capacity(Some(memory.len())),
+        chain::MIN_LOOKUP_ENTRIES,
+        Some(CodeWindow {
+            exec: address,
+            write: address,
+            bytes: memory.len(),
+        }),
+    ));
+    let hub = Hub::new(2, NoKick);
+    machine.code_hub = Some(Arc::clone(&hub));
+    (machine, hub)
+}
+
+/// Fill the part the code of `slot` lies in, move the ring on and choose
+/// that part to go, as an install of another PE does with the ring full.
+fn choose_part_of(machine: &Machine<FakeHost, NoDevices>, slot: usize) -> u32 {
+    let arena = machine.code.arena.as_ref().expect("an arena");
+    let part = arena.part_of(machine.code.blocks[slot].code.0).unwrap() as u32;
+    let ring = &arena.ring;
+    while let Ok(place) = ring.take(board::YOUNG, 16, 16) {
+        ring.release(place);
+    }
+    let full = ring.head(board::YOUNG);
+    assert_eq!(
+        ring.advance(board::YOUNG, full, &board::Grace::new(1), None),
+        board::Advance::Moved
+    );
+    assert!(ring.choose_part(part));
+    part
+}
+
+/// The run that ended in block `owner` at [`MOVED`]'s page is named by an
+/// alias that serves its exit and is found by nothing else.
+fn ends_in_code_that_went(machine: &mut Machine<FakeHost, NoDevices>, owner: usize) {
+    let (code, targets) = {
+        let block = &machine.code.blocks[owner];
+        let targets: Vec<u64> = block.successors.iter().map(|exit| exit.target.0).collect();
+        (block.code, targets)
+    };
+    let rows: Vec<u64> = row_pcs(machine, owner)
         .iter()
         .map(|pc| pc + (MOVED - BASE))
         .collect();
-
-    // Simulate another PE retiring the owner's arena part while this PE is
-    // still inside native execution: installed() is None, while get() and
-    // recovery() stay readable until this PE crosses its grace boundary.
-    machine.code.blocks.retire(owner);
-    assert!(machine.code.blocks.installed(owner).is_none());
-    assert!(machine.code.blocks.get(owner).is_some());
-
-    let alias = machine
-        .shared_block(owner, MOVED)
-        .expect("concurrently retired owner must not fatally stop the PE");
-    assert_ne!(alias, owner);
-    assert_eq!(machine.code.blocks[alias].pc, MOVED);
-    assert_eq!(row_pcs(&machine, alias), expected_rows);
-    assert_eq!(machine.statistics.share_aliases.failed, 0);
-
-    machine.release_ephemeral_alias();
+    let alias = machine.shared_block(owner, MOVED).unwrap();
+    // The slot may be `owner`'s own, given again.
+    let blocks = &machine.code.blocks;
+    assert_eq!((blocks[alias].pc, blocks[alias].code), (MOVED, code));
+    let moved: Vec<u64> = (blocks[alias].successors.iter())
+        .map(|exit| exit.target.0 - (MOVED - BASE))
+        .collect();
+    assert_eq!(moved, targets);
+    // A fault in it recovers at its own page.
+    assert!(!rows.is_empty());
+    assert_eq!(row_pcs(machine, alias), rows);
     assert!(!machine.code.blocks.record(alias).live());
+    let counts = machine.statistics.share_aliases;
+    assert_eq!((counts.gone, counts.failed, counts.made), (1, 0, 0));
+    // The next fetch there finds no block of the part that goes.
+    let Ok(Fetched::Block(fetched)) = machine.fetch_block(MOVED, false) else {
+        panic!("a block");
+    };
+    assert_ne!(machine.code.blocks[fetched].code, code);
+    assert!(machine.code.blocks.record(fetched).live());
+}
+
+/// Issue #164: with the code cache full, another PE retired the part this
+/// PE's run was in, and the run's end in shared code stopped the machine.
+#[test]
+fn a_run_that_ends_in_shared_code_another_pe_retired_goes_on() {
+    let mut memory = vec![0u8; 4 * 4096];
+    let (mut machine, hub) = board_of_two(&mut memory);
+    let Ok(Fetched::Block(owner)) = machine.fetch_block(BASE, false) else {
+        panic!("a block");
+    };
+    hub.board.grace.enter(0);
+    let part = choose_part_of(&machine, owner);
+    let range = machine.code.arena.as_ref().expect("an arena").range(part);
+    machine.evict_code(range);
+    assert!(!machine.code.blocks.record(owner).live());
+    ends_in_code_that_went(&mut machine, owner);
+    hub.board.grace.leave(0);
+}
+
+/// The same between the choice of the part and the retirement of its
+/// blocks: the block is still installed, its part takes no more.
+#[test]
+fn a_run_that_ends_in_shared_code_of_a_part_chosen_to_go_goes_on() {
+    let mut memory = vec![0u8; 4 * 4096];
+    let (mut machine, hub) = board_of_two(&mut memory);
+    let Ok(Fetched::Block(owner)) = machine.fetch_block(BASE, false) else {
+        panic!("a block");
+    };
+    hub.board.grace.enter(0);
+    choose_part_of(&machine, owner);
+    assert!(machine.code.blocks.record(owner).live());
+    ends_in_code_that_went(&mut machine, owner);
+    hub.board.grace.leave(0);
 }

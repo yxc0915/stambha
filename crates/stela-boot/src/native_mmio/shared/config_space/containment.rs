@@ -340,7 +340,13 @@ impl<'a> ContainedPci<'a> {
 /// What the census read of the memory around one function: see
 /// [`Source::fabric_memory`].
 pub(crate) struct FabricMemory {
+    /// The windows of the bridges not above the function.
     pub(crate) claimed: Vec<core::ops::Range<u64>>,
+    /// The extents of the BARs and ROMs under its root bridge, each no
+    /// larger than the bridges above it forward ([`placement::behind`]).
+    pub(crate) beside: Vec<core::ops::Range<u64>>,
+    /// Those under every other root bridge.
+    pub(crate) elsewhere: Vec<core::ops::Range<u64>>,
     pub(crate) upstream: Vec<placement::BridgeWindows>,
     /// The function's own dwords 0x10 through 0x3c at the census.
     pub(crate) own: placement::Words,
@@ -352,9 +358,9 @@ impl Source {
     /// expansion ROM and bridge window ([`placement::decoded`]) as claims,
     /// except the windows of the bridges above `address`, which come
     /// apart, nearest first, as the windows the BAR must lie in. Refused
-    /// with a sentence when the fabric is not parked, or the census left a
-    /// function out or could not read one: what such a function decodes is
-    /// unknown.
+    /// with a sentence when the fabric is not parked, or the census could
+    /// not read a function or left out one that may decode memory
+    /// ([`census::LeftOut::unknown_memory`]).
     pub(crate) fn fabric_memory(&self, address: Address) -> Result<FabricMemory, String> {
         let cohort = self
             .pci_slots
@@ -364,10 +370,8 @@ impl Source {
         let Cohort::Parked(fabric) = &*cohort else {
             return Err(String::from("no PCI census was kept"));
         };
-        if !fabric.left_out.is_empty() {
-            return Err(String::from(
-                "the PCI census left functions out, and what they decode is unknown",
-            ));
+        if let Some(why) = fabric.left_out.unknown_memory() {
+            return Err(why);
         }
         let find = |address: Address| {
             fabric
@@ -383,14 +387,46 @@ impl Source {
             above.push(bridge);
             route = find(bridge)?.route;
         }
+        // The root bus `slot` is on or below.
+        let root_bus = |slot: &Slot| -> Result<(u16, u8), String> {
+            let mut at = slot.address;
+            let mut route = slot.route;
+            while let topology::Parent::Bridge(bridge) = route {
+                at = bridge;
+                route = find(bridge)?.route;
+            }
+            Ok((at.segment, at.bus))
+        };
+        let bus = root_bus(own)?;
+        let mut beside = Vec::new();
+        let mut elsewhere = Vec::new();
         let mut claimed = Vec::new();
         let mut upstream = Vec::new();
         for slot in &fabric.slots {
             let words = slot.words.ok_or_else(|| {
                 alloc::format!("the PCI census could not read {}'s BARs", slot.address)
             })?;
-            let (claims, windows) = placement::decoded(&words, slot.header.bridge.is_some());
-            claimed.extend(claims);
+            let (mut claims, windows) = placement::decoded(&words, slot.header.bridge.is_some());
+            // A BAR's alignment alone may allow it far more than the
+            // bridges above it forward.
+            let mut route = slot.route;
+            while let topology::Parent::Bridge(bridge) = route {
+                let bridge = find(bridge)?;
+                let words = bridge.words.ok_or_else(|| {
+                    alloc::format!("the PCI census could not read {}'s BARs", bridge.address)
+                })?;
+                if let (_, Some(forwarded)) = placement::decoded(&words, true) {
+                    for claim in &mut claims {
+                        *claim = placement::behind(claim, &forwarded);
+                    }
+                }
+                route = bridge.route;
+            }
+            if root_bus(slot)? == bus {
+                beside.extend(claims);
+            } else {
+                elsewhere.extend(claims);
+            }
             if let Some(windows) = windows
                 && !above.contains(&slot.address)
             {
@@ -404,6 +440,8 @@ impl Source {
         }
         Ok(FabricMemory {
             claimed,
+            beside,
+            elsewhere,
             upstream,
             own: own.words.expect("every slot's words were read above"),
         })
@@ -469,7 +507,7 @@ impl fmt::Display for ContainmentError {
                         observed,
                         ..
                     } if (expected ^ observed) & u32::from(COMMAND_MASTER) != 0 => f.write_str(
-                        "; the function keeps bus mastering on, so Stela cannot hold it stopped",
+                        "; the function keeps bus mastering on, so Stambha cannot hold it stopped",
                     ),
                     ConfigFailure::Readback {
                         offset: COMMAND, ..
@@ -499,7 +537,7 @@ impl fmt::Display for ContainmentError {
             Cause::Claim(cause) => {
                 write!(f, "{cause}")?;
                 if let ConfigEffect::WriteMayHaveApplied { offset, .. } = self.effect {
-                    write!(f, " after Stela wrote its register {offset:#x}")?;
+                    write!(f, " after Stambha wrote its register {offset:#x}")?;
                 }
                 Ok(())
             }
@@ -991,13 +1029,14 @@ enum Observed {
     /// Nothing answers.
     Absent,
     /// Something answers that the census reads as no function
-    /// (`census::LeftOut`).
-    Skipped,
+    /// (`census::LeftOut`), and the memory it decodes.
+    Skipped(census::LeftMemory),
     Function(Input),
     /// A function the fabric does not drive, left idle with the buses
-    /// behind it, and its layout dword.
+    /// behind it, its layout dword and the memory it decodes.
     Left {
         layout: u32,
+        memory: census::LeftMemory,
         behind: Option<RangeInclusive<u8>>,
     },
 }
@@ -1034,7 +1073,11 @@ impl Input {
             census::Found::Absent => return Ok(Observed::Absent),
             census::Found::Skipped(oddity) => {
                 report_oddity(oddity, address);
-                return Ok(Observed::Skipped);
+                let memory = match oddity {
+                    census::Oddity::NoVendor => census::LeftMemory::of(reader.read32(address, 4)?),
+                    _ => census::LeftMemory::Unread,
+                };
+                return Ok(Observed::Skipped(memory));
             }
             census::Found::ActiveWithoutVendor => {
                 return Err(topology::Error::ActiveWithoutVendor(address).into());
@@ -1045,7 +1088,7 @@ impl Input {
             && repeats(reader, first, address)?
         {
             report_oddity(census::Oddity::Alias, address);
-            return Ok(Observed::Skipped);
+            return Ok(Observed::Skipped(census::LeftMemory::Nothing));
         }
         let class_revision = reader.read32(address, 8)?;
         if class_revision == u32::MAX {
@@ -1068,7 +1111,8 @@ impl Input {
                 // Not driven: there is no CardBus driver, and Linux ignores
                 // an unknown header. Left alone only while it cannot reach
                 // memory or raise INTx.
-                if !census::quiet(reader.read32(address, 4)?) {
+                let command_status = reader.read32(address, 4)?;
+                if !census::quiet(command_status) {
                     return Err(topology::Error::ActiveUnsupportedHeader(address).into());
                 }
                 report_oddity(census::Oddity::UnsupportedHeader, address);
@@ -1081,7 +1125,11 @@ impl Input {
                 } else {
                     None
                 };
-                return Ok(Observed::Left { layout, behind });
+                return Ok(Observed::Left {
+                    layout,
+                    memory: census::LeftMemory::of(command_status),
+                    behind,
+                });
             }
         };
         let unrouted = bridge.is_some_and(|buses| {
@@ -1186,8 +1234,10 @@ fn census(
                         .map_err(|error| error.at(address))?;
                     let layout = match observed {
                         Observed::Absent => continue,
-                        Observed::Skipped => {
-                            left_out.function(address).map_err(|_| Error::Exhausted)?;
+                        Observed::Skipped(memory) => {
+                            left_out
+                                .function(address, memory)
+                                .map_err(|_| Error::Exhausted)?;
                             continue;
                         }
                         Observed::Function(input) => {
@@ -1209,8 +1259,14 @@ fn census(
                             inputs.push(input);
                             layout
                         }
-                        Observed::Left { layout, behind } => {
-                            left_out.function(address).map_err(|_| Error::Exhausted)?;
+                        Observed::Left {
+                            layout,
+                            memory,
+                            behind,
+                        } => {
+                            left_out
+                                .function(address, memory)
+                                .map_err(|_| Error::Exhausted)?;
                             if let Some(buses) = behind {
                                 admitted.try_reserve(1).map_err(|_| Error::Exhausted)?;
                                 admitted.push((address, buses.clone()));

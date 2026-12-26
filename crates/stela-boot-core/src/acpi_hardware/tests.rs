@@ -55,22 +55,111 @@ fn names_what_entering_acpi_mode_takes() {
         none.entry(Some(0)),
         "SCI_EN is clear and the FADT has no SMI_CMD or ACPI_ENABLE"
     );
-    let line = starting_line(&registers, "GSI 9 low level", Some(1));
+    let line = starting_line(Decision::Given, &registers, "GSI 9 low level", Some(1));
     assert_eq!(
         line,
         "ACPI hardware mode starting (--acpi-hardware): SCI_INT 9 on GSI 9 low level; the \
          firmware left SCI_EN set, so no SMI_CMD write enters ACPI mode\n"
     );
+    assert!(
+        starting_line(Decision::Laptop, &registers, "GSI 9 low level", Some(1))
+            .starts_with("ACPI hardware mode starting (a laptop, by default): SCI_INT 9")
+    );
 }
 
 #[test]
 fn the_off_lines_name_the_option_and_what_stays_off() {
-    let off = off_line();
-    assert!(off.starts_with("UNSUPPORTED ACPI hardware mode: off unless --acpi-hardware"));
-    assert!(off.contains(WITHOUT) && off.ends_with('\n'));
-    let refused = refused_line("the SCI's route was not captured");
-    assert!(refused.contains("--acpi-hardware is given, but the SCI's route was not captured"));
-    assert!(refused.contains(WITHOUT));
+    let off = off_line(Decision::Off(NOT_A_LAPTOP));
+    assert_eq!(
+        off,
+        alloc::format!(
+            "UNSUPPORTED ACPI hardware mode: off (not a laptop by its FADT's profile; \
+             --acpi-hardware turns it on): no ACPI interrupt, ACPI events or deferred firmware \
+             work; off because of it: {WITHOUT}\n"
+        )
+    );
+    let fell_back = fallback_line("the SCI's route was not captured");
+    assert_eq!(
+        fell_back,
+        alloc::format!(
+            "UNSUPPORTED ACPI hardware mode fell back: the SCI's route was not captured, so the \
+             boot goes on without it; off because of it: {WITHOUT}\n"
+        )
+    );
+}
+
+/// The FA608PP's FADT says mobile: a laptop runs hardware mode unless
+/// `--no-acpi-hardware` or `--laptop off`; a desktop runs it only when
+/// `--acpi-hardware` asks, which `--no-acpi-hardware` still overrules.
+#[test]
+fn a_laptop_by_its_fadt_runs_hardware_mode_by_default() {
+    use crate::options::System;
+    let parse = |line: &str| {
+        let mut options = System::parse(line).unwrap();
+        options.apply_feature_defaults();
+        options
+    };
+    let plain = parse("--system --input");
+    for profile in [2, 6, 8] {
+        assert_eq!(decide(&plain, Some(profile)), Decision::Laptop);
+    }
+    for profile in [None, Some(0), Some(1), Some(3), Some(4), Some(7)] {
+        assert_eq!(decide(&plain, profile), Decision::Off(NOT_A_LAPTOP));
+    }
+    assert_eq!(
+        decide(&parse("--system --input --no-acpi-hardware"), Some(2)),
+        Decision::Off(TURNED_OFF)
+    );
+    assert_eq!(
+        decide(&parse("--system --input --laptop off"), Some(2)),
+        Decision::Off(LAPTOP_OFF)
+    );
+    let given = parse("--system --input --acpi-hardware");
+    assert_eq!(decide(&given, Some(1)), Decision::Given);
+    assert_eq!(decide(&given, None), Decision::Given);
+    // A hand-written option outranks `--laptop off`.
+    assert_eq!(
+        decide(&parse("--system --acpi-hardware --laptop off"), Some(2)),
+        Decision::Given
+    );
+    assert_eq!(
+        decide(
+            &parse("--system --acpi-hardware --no-acpi-hardware"),
+            Some(2)
+        ),
+        Decision::Off(TURNED_OFF)
+    );
+    assert!(Decision::Laptop.on() && Decision::Given.on());
+    assert!(!Decision::Off(TURNED_OFF).on());
+    assert_eq!(
+        Decision::Laptop.line(),
+        "FEATURES ACPI hardware mode on: a laptop by its FADT's profile (battery, lid, \
+         brightness keys); --no-acpi-hardware turns it off\n"
+    );
+    assert_eq!(
+        Decision::Given.line(),
+        "FEATURES ACPI hardware mode on: --acpi-hardware\n"
+    );
+    assert_eq!(
+        Decision::Off(TURNED_OFF).line(),
+        "FEATURES ACPI hardware mode off: --no-acpi-hardware\n"
+    );
+}
+
+/// The firmware's deferred work that overruns its bound twice stops
+/// hardware mode for the rest of the boot, once.
+#[test]
+fn deferred_work_that_overruns_twice_stops_hardware_mode() {
+    let mut overruns = Overruns::default();
+    assert!(!overruns.overran());
+    assert!(overruns.overran(), "the second overrun stops it");
+    assert!(!overruns.overran(), "and says so once");
+    assert_eq!(
+        stopped_line(10),
+        "UNSUPPORTED ACPI hardware mode stopped: the firmware's deferred work did not finish \
+         within 10 s twice, so ACPI events and the battery's polls stop for the rest of the \
+         boot, as without hardware mode\n"
+    );
 }
 
 /// A turn every 4 ms (250 a second) for `ms`, each interrupted when
@@ -236,4 +325,83 @@ fn each_query_number_is_named_once() {
     assert!(ec.first(0xff));
     assert!(ec.first(0));
     assert!(!ec.first(0xff));
+}
+
+#[test]
+fn repeated_queries_are_logged_up_to_a_bound_of_each_kind() {
+    let mut ec = EcGovernor::new(0);
+    for _ in 0..LOGGED_REPEATS {
+        assert!(ec.repeated(0));
+    }
+    assert!(!ec.repeated(0));
+    // Those that called the firmware's SMIs keep their own lines.
+    for _ in 0..LOGGED_REPEATS {
+        assert!(ec.repeated(2));
+    }
+    assert!(!ec.repeated(1));
+}
+
+#[test]
+fn a_query_that_holds_the_boot_processor_is_named_up_to_a_bound() {
+    let mut ec = EcGovernor::new(0);
+    assert!(!ec.held(HELD_MS - 1), "an ordinary query");
+    for _ in 0..LOGGED_HOLDS {
+        assert!(ec.held(1_001));
+    }
+    assert!(!ec.held(1_001));
+    let line = held_line(0x0b, 1_001, 1_000);
+    assert!(line.contains("_Q0B held the boot processor 1001 ms, 1000 ms of them in AML's Sleep"));
+}
+
+#[test]
+fn a_processors_notification_does_not_refresh_the_power_objects() {
+    let processors = [String::from("\\_PR_.CP00"), String::from("\\_PR_.CP01")];
+    // Coreboot's PNOT notifies each processor when _PSR is read.
+    assert!(!may_change_power(Some("\\_PR_.CP00"), &processors));
+    assert!(!may_change_power(Some("\\_PR_.CP01"), &processors));
+    // A battery, the AC adapter, the lid and an unnamed object still do.
+    for path in ["\\_SB_.EC__.BAT0", "\\_SB_.EC__.AC__", "\\_SB_.LID_"] {
+        assert!(may_change_power(Some(path), &processors), "{path}");
+    }
+    assert!(may_change_power(None, &processors));
+    // Where the processors cannot be read, every notification does.
+    assert!(may_change_power(Some("\\_PR_.CP00"), &[]));
+}
+
+#[test]
+fn an_ec_that_fails_again_soon_is_tried_less_often_and_one_that_works_starts_over() {
+    let mut recovery = EcRecovery::default();
+    assert!(recovery.due(0));
+    assert_eq!(recovery.tried(0), 5);
+    // It fails at each reading after it came back.
+    let mut now = 0;
+    let mut waits = Vec::new();
+    for _ in 0..8 {
+        let wait = (1..).find(|&s| recovery.due(now + s * 1000)).unwrap();
+        now += wait * 1000;
+        waits.push(recovery.tried(now));
+    }
+    assert_eq!(waits, [10, 20, 40, 80, 160, 300, 300, 300]);
+    // A ThinkPad T480's fails every few minutes and works in between.
+    now += 300_000 + 60_000;
+    assert_eq!(recovery.tried(now), 5);
+    assert_eq!(recovery.tried(now + 170_000), 5);
+}
+
+#[test]
+fn ec_events_go_on_after_a_recovery_only_where_they_were_stopped() {
+    let mut governor = EcGovernor::new(0);
+    assert!(governor.first(0x14));
+    assert!(!governor.resume(), "nothing stopped");
+    for _ in 1..EC_FAILURES {
+        assert!(!governor.failed());
+    }
+    assert!(governor.failed());
+    assert_eq!(governor.admit(1), Admit::Stopped);
+    assert!(governor.resume());
+    assert!(!governor.resume(), "once");
+    assert_eq!(governor.admit(2), Admit::Take);
+    // Its failures count anew, and what the boot named stays named.
+    assert!(!governor.failed());
+    assert!(!governor.first(0x14));
 }

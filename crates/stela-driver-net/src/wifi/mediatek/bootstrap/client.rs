@@ -283,6 +283,12 @@ struct Owned<I: BarIo, Q: QueueIo, C: 'static> {
     /// The latest authentication or association frame, whose TX status
     /// paces the exchange (`ifmgd->status_received`).
     mlme_receipt: Option<Receipt>,
+    /// How the last join ended (`None` inside: the OS's own leave), and the
+    /// TX statuses of its authentication and association frames, acknowledged
+    /// and not, for the keeper's failure line.
+    join_end: Option<Option<station::Failure>>,
+    mlme_acked: u16,
+    mlme_lost: u16,
     /// The bound 6 GHz transport until its peer retires after drain.
     six_ghz: Option<six_ghz::Bound>,
     /// The interface's own registration while an AP MLD association's
@@ -394,6 +400,9 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
                 authentication_deadline: None,
                 authentication_end: None,
                 mlme_receipt: None,
+                join_end: None,
+                mlme_acked: 0,
+                mlme_lost: 0,
                 six_ghz: None,
                 single_link: None,
                 links: Vec::new(),
@@ -417,6 +426,52 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
     }
     pub fn station(&self) -> &Station {
         &self.state().station
+    }
+    /// The data queue's state, for a join that went unanswered: frames the
+    /// DMA has not taken, tokens not freed, TX-free notices seen and skipped.
+    pub fn transmit_detail(&self) -> alloc::string::String {
+        match self.state().controller.state().data_tx.as_ref() {
+            Some(q) => alloc::format!(
+                "tx descriptors={} tokens={} frees={} skipped={} poisoned={}",
+                q.pending_descriptors(),
+                q.outstanding_tokens(),
+                q.seen_frees(),
+                q.ignored_frees(),
+                q.is_poisoned()
+            ),
+            None => "tx none".into(),
+        }
+    }
+    /// How the last join ended, with its management frames' TX statuses,
+    /// and whether no authentication or association frame of it reached the
+    /// AP: every one the firmware reported went unacknowledged, and the join
+    /// ended by its retries running out.
+    pub fn join_end(&self) -> Option<(alloc::string::String, bool)> {
+        let s = self.state();
+        let failure = (*s.join_end.as_ref()?)?;
+        let unheard = matches!(
+            failure,
+            station::Failure::Timeout | station::Failure::Transmit
+        ) && s.mlme_acked == 0
+            && s.mlme_lost > 0;
+        Some((
+            alloc::format!(
+                "{failure:?}, authentication and association frames acknowledged {} not {}",
+                s.mlme_acked,
+                s.mlme_lost
+            ),
+            unheard,
+        ))
+    }
+    /// The chip is an MT7925 (connac3), not a connac2 MT7921/22/02.
+    pub fn is_mt7925(&self) -> bool {
+        self.state().controller.state().identity.chip == Chip::Mt7925
+    }
+    /// A join begins: the last one's end and TX statuses are forgotten.
+    fn join_begins(s: &mut Owned<I, Q, C>) {
+        s.join_end = None;
+        s.mlme_acked = 0;
+        s.mlme_lost = 0;
     }
     pub fn replies(&self) -> &[mailbox::UnifiedReply] {
         &self.state().replies
@@ -589,22 +644,27 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
                     Self::set_timing(&mut s.controller, p)?;
                 }
                 Self::command(s, Command::StationRecord, &broadcast)?;
-                let beacon_filter = codec.beacon_filter(p).map_err(Error::Codec)?;
-                Self::send(s, &beacon_filter)?;
-                s.transport_facts
-                    .try_reserve(1)
-                    .map_err(|_| Error::NoMemory)?;
-                let filter = codec.filter(p, true).map_err(Error::Codec)?;
-                let fact = s
-                    .controller
-                    .state_mut()
-                    .mailbox
-                    .as_mut()
-                    .unwrap()
-                    .initial(&filter)
-                    .map_err(Error::Transport)?;
-                s.transport_facts.push(fact);
-                Self::command(s, Command::BssInfo, &p.awake().map_err(Error::Codec)?)?;
+                // With the beacon filter and the awake update sent after the
+                // association, an MT7921/22 link dropped about 30 s later;
+                // both only save power, so connac2 goes without them.
+                if s.controller.state().identity.chip == Chip::Mt7925 {
+                    let beacon_filter = codec.beacon_filter(p).map_err(Error::Codec)?;
+                    Self::send(s, &beacon_filter)?;
+                    s.transport_facts
+                        .try_reserve(1)
+                        .map_err(|_| Error::NoMemory)?;
+                    let filter = codec.filter(p, true).map_err(Error::Codec)?;
+                    let fact = s
+                        .controller
+                        .state_mut()
+                        .mailbox
+                        .as_mut()
+                        .unwrap()
+                        .initial(&filter)
+                        .map_err(Error::Transport)?;
+                    s.transport_facts.push(fact);
+                    Self::command(s, Command::BssInfo, &p.awake().map_err(Error::Codec)?)?;
+                }
                 s.profile = Some(p);
                 s.format_generation = Some(s.peer_generation);
                 Self::abort_channel(s)?;

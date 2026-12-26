@@ -1,12 +1,14 @@
 //! The startup menu (`stela_loader::mount_interface`): when the boot volume
-//! has `choices.cfg`, `stela.efi` lists on the framebuffer, in Stela's look
-//! ([`ui`]), the entries that can start now, then the PC firmware's own
-//! boot entries (`firmware::entries`), with one highlighted. A macOS entry
+//! has `choices.cfg`, `stela.efi` shows on the framebuffer, in Stambha's
+//! look ([`ui`], `menu_page`), a tile for each entry that can start now,
+//! then for the PC firmware's own boot entries (`firmware::entries`), then
+//! for the Wi-Fi page, with one highlighted. A macOS entry
 //! is left out until a macOS is installed or while Install macOS has not
 //! prepared its SSD or the disk it chose is gone (`chosen_disk::Stale`),
-//! and Install macOS once it has (`selection::ready`). Up and Down move the
-//! highlight, Enter starts the highlighted entry, and an entry's key (`1`-`9`,
-//! then `a`-`z`) starts it at once; a firmware entry restarts the PC into it.
+//! and Install macOS once it has (`selection::ready`). Left and Right, or Up
+//! and Down, move the highlight, Enter starts the highlighted entry, and an
+//! entry's key (`1`-`9`, then `a`-`z`) starts it at once; a firmware entry
+//! restarts the PC into it.
 //! When the first entry, the one `stela.cfg` holds, is the only Mac that
 //! can start now and the PC has no other system on its disks, it starts at
 //! once unless a key is held or pressed within [`GLANCE`], as a Mac shows
@@ -29,8 +31,11 @@ use crate::{
 use alloc::{format, string::String, vec::Vec};
 use core::time::Duration;
 use stela_boot_core::{
-    chosen_disk::{Adopted, adopt},
+    chosen_disk::{Adopted, NotOffered, Stale, adopt},
+    festive::Snow,
+    menu_page,
     options::{System, WIFI_PREFER, wifi_word},
+    paint::Area,
     wifi_hardware, wifi_page,
 };
 use stela_contracts::refuse;
@@ -53,6 +58,8 @@ const TICK: Duration = Duration::from_secs(1);
 /// starts without one: longer than a held key's repeat and a USB keyboard's
 /// polling, short enough not to be a wait.
 const GLANCE: Duration = Duration::from_millis(250);
+/// Between two steps of the holidays' snow.
+const FLURRY: Duration = Duration::from_millis(80);
 
 pub(crate) enum Press {
     Up,
@@ -76,6 +83,23 @@ pub(crate) enum Wait {
     Timeout,
     /// The console cannot be waited on.
     NoInput,
+}
+
+/// [`key`], with the snow over `canvas` falling a step every [`FLURRY`].
+fn key_in_the_snow(timeout: Option<Duration>, snow: &mut Snow, canvas: &mut Canvas) -> Wait {
+    let steps = timeout.map(|timeout| timeout.as_millis() / FLURRY.as_millis());
+    let mut step = 0;
+    loop {
+        match key(Some(FLURRY)) {
+            Wait::Timeout => step += 1,
+            ended => return ended,
+        }
+        if steps.is_some_and(|steps| step >= steps) {
+            return Wait::Timeout;
+        }
+        snow.fall(canvas);
+        canvas.show_pixels(snow.touched());
+    }
 }
 
 /// The next key, waiting up to `timeout` (forever with `None`).
@@ -147,7 +171,13 @@ fn read(volume: &mut FileSystem) -> Option<Choices> {
         .and_then(|bytes| String::from_utf8(bytes).map_err(|_| refuse!("choices.cfg is not UTF-8")))
         .and_then(|text| Ok(Choices::parse(&text)?));
     match choices {
-        Ok(choices) => Some(choices),
+        Ok(choices) => {
+            // The menu offers the Wi-Fi of a chip an entry would start.
+            stela_drivers::net::wifi::intel::gen1::enable(choices.entries.iter().any(|entry| {
+                System::parse(&entry.options).is_ok_and(|system| system.intel_wifi_7000)
+            }));
+            Some(choices)
+        }
         Err(error) => {
             output::arguments(format_args!("CHOICES refused: {error}\n"));
             None
@@ -223,6 +253,53 @@ fn startup_disk(
     }
 }
 
+/// Why the macOS choice `options` is left out though this PC's disks hold a
+/// macOS partition of Stela's; `None` when they hold none. `recorded` is how
+/// the choice stands on the disk the USB records, none without a record, and
+/// each partition found is then asked itself.
+fn not_offered(
+    options: &str,
+    recorded: Option<Readiness>,
+    pending: &Pending,
+) -> Option<NotOffered> {
+    let found = crate::installer::installed();
+    if found.is_empty() {
+        return None;
+    }
+    let states: Vec<Readiness> = match recorded {
+        Some(readiness) => Vec::from([readiness]),
+        None => found
+            .iter()
+            .filter_map(|disk| with_disk(options, Some(disk)))
+            .map(|options| selection::ready(&options, ChoiceKind::Mac, pending))
+            .collect(),
+    };
+    let ready = states.iter().filter(|r| **r == Readiness::Ready).count();
+    let why = if ready > 1 {
+        NotOffered::Several
+    } else {
+        // What a person would least like erased comes first.
+        states
+            .iter()
+            .filter_map(|readiness| match readiness {
+                Readiness::Ready => None,
+                Readiness::Unknown => Some((0, NotOffered::Unread)),
+                Readiness::Unprepared => Some((2, NotOffered::Unfinished)),
+                Readiness::NotInstalled | Readiness::Stale(Stale::NoMacOs) => {
+                    Some((3, NotOffered::NoSystem))
+                }
+                Readiness::Stale(_) => Some((1, NotOffered::OtherDisk)),
+            })
+            .min_by_key(|(order, _)| *order)
+            .map(|(_, why)| why)?
+    };
+    output::arguments(format_args!(
+        "CHOICE macOS not offered though this PC has {} macOS partitions: {why:?}\n",
+        found.len()
+    ));
+    Some(why)
+}
+
 /// The disk a choice of `kind` takes ([`chosen_disk::disk_for`]).
 fn disk_for(kind: ChoiceKind, disk: Option<&str>, found: bool) -> Option<&str> {
     stela_boot_core::chosen_disk::disk_for(kind == ChoiceKind::Mac, disk, found)
@@ -267,9 +344,6 @@ pub fn unchosen(options: &[u8]) -> bool {
         .is_ok_and(|text| text.split_ascii_whitespace().any(|w| w == CHOSEN_DISK))
 }
 
-/// The heading over the firmware's entries.
-const PC: &str = "This PC";
-
 /// The SSD (`--storage`) a startup choice's options name.
 fn storage(options: &str) -> Option<&str> {
     let mut words = options.split_ascii_whitespace();
@@ -303,6 +377,9 @@ struct Menu<'a> {
     notice: Option<&'static str>,
     /// Why the machine can only be set up, shown while nothing else is.
     held: Option<&'a str>,
+    /// Why a macOS partition on this PC's disks is not offered, shown in
+    /// place of `held`.
+    not_offered: Option<NotOffered>,
     /// The Wi-Fi network an entry joins (its `--wifi`), which `W` opens the
     /// Wi-Fi page for ([`crate::wifi_menu`]); none when no entry joins one.
     wifi: Option<String>,
@@ -375,6 +452,8 @@ impl<'a> Menu<'a> {
             .map(|(_, options)| options.as_deref().and_then(storage))
             .collect();
         let mut items = Vec::new();
+        // The first macOS choice left out, while none can start.
+        let mut missing = None;
         for (n, entry) in choices.entries.iter().enumerate() {
             let kind = entry.kind();
             let left_out = match (kind, readiness[n]) {
@@ -391,14 +470,29 @@ impl<'a> Menu<'a> {
                 _ => None,
             };
             match left_out {
-                Some(reason) => output::arguments(format_args!(
-                    "CHOICE {} ({}) left out: {reason}\n",
-                    n + 1,
-                    entry.name
-                )),
+                Some(reason) => {
+                    output::arguments(format_args!(
+                        "CHOICE {} ({}) left out: {reason}\n",
+                        n + 1,
+                        entry.name
+                    ));
+                    if kind == ChoiceKind::Mac && missing.is_none() {
+                        missing = Some(n);
+                    }
+                }
                 None => items.push(Item::Choice(n, kind)),
             }
         }
+        let mac_offered = items
+            .iter()
+            .any(|item| matches!(item, Item::Choice(_, ChoiceKind::Mac)));
+        let not_offered = missing.filter(|_| !mac_offered).and_then(|n| {
+            not_offered(
+                &choices.entries[n].options,
+                resolved[n].as_ref().map(|_| readiness[n]),
+                pending,
+            )
+        });
         // A setup without its restore choice still lists its own.
         if items.is_empty() {
             items.extend(
@@ -457,6 +551,7 @@ impl<'a> Menu<'a> {
             selected,
             notice: None,
             held,
+            not_offered,
             wifi: choices
                 .entries
                 .iter()
@@ -475,65 +570,95 @@ impl<'a> Menu<'a> {
         }
     }
 
-    /// The entries under the header, the highlighted one raised with an
-    /// orange mark, then the countdown or a notice.
-    fn draw(&self, canvas: &mut Canvas) {
-        const ROW: usize = 36;
-        let (width, height) = canvas.size();
-        canvas.fill(0, 0, width, height, ui::BACKGROUND);
-        let top = canvas.header() + 24;
-        let column = width.saturating_sub(32).min(440);
-        let left = (width - column) / 2;
-        let fits = (height.saturating_sub(top + 120) / ROW).max(1);
-        let first = stela_boot_core::screen::window(self.selected, self.items.len(), fits);
-        let mut y = top;
-        let mut firmware = false;
-        for index in (first..self.items.len()).take(fits) {
-            let item = &self.items[index];
-            if !firmware && matches!(item, Item::Firmware(_)) {
-                firmware = true;
-                y += 16;
-                canvas.text(left + 16, y, PC, 1, ui::DIM);
-                y += 28;
-            }
-            if index == self.selected {
-                canvas.panel(left, y, column, ROW - 4, 8, ui::RAISED);
-                canvas.panel(left + 6, y + 9, 3, ROW - 22, 1, ui::ORANGE);
-            }
-            canvas.text(left + 20, y + 8, self.name(item), 1, ui::TEXT);
-            y += ROW;
-        }
-        // The network this boot joins first and the Wi-Fi page's key, on
-        // the bottom line.
+    /// Whether the menu starts macOS by itself, at once or after its
+    /// countdown, with macOS's own Wi-Fi hardware wherever Wi-Fi is its
+    /// network (`stela_boot_core::wifi_native`).
+    fn starts_native_wifi(&self) -> bool {
+        use stela_boot_core::wifi_native::{Asked, turned_off};
+        let Some(Item::Choice(n, ChoiceKind::Mac)) = self.items.first() else {
+            return false;
+        };
+        (self.glance || self.countdown.is_some())
+            && System::parse(&self.choices.entries[*n].options).is_ok_and(|system| {
+                let asked = Asked {
+                    chip: system.wifi_native,
+                    port: system.wifi_native_port,
+                    off: system.no_wifi_native,
+                };
+                system.guest_network && !turned_off(asked, crate::log_file::earlier_wifi_native())
+            })
+    }
+
+    /// What `W`, or Enter on the Wi-Fi tile, opens: the Wi-Fi page, or the
+    /// page saying why the PC's Wi-Fi is not available.
+    fn wifi_pick(&self) -> Option<Pick> {
         if self.wifi_offered {
-            let line = wifi_page::status_line(
+            return Some(Pick::Wifi);
+        }
+        self.wifi_hardware
+            .as_ref()
+            .and_then(wifi_hardware::Hardware::unavailable)
+            .map(Pick::Unavailable)
+    }
+
+    /// The Wi-Fi tile's line, when the menu shows the tile after the
+    /// entries: with a Wi-Fi chip the driver starts, or one it does not
+    /// support yet; not on a PC with no Wi-Fi chip, where `W` still says so.
+    fn wifi_tile(&self) -> Option<String> {
+        if self.wifi_offered {
+            return Some(wifi_page::tile_detail(
                 self.wifi.as_deref(),
                 self.wifi_prefer.as_deref(),
                 self.wifi_saved,
-            );
-            canvas.text_centred(width / 2, height.saturating_sub(24), &line, 1, ui::DIM);
-        } else if let Some(line) = self
-            .wifi_hardware
+            ));
+        }
+        self.wifi_hardware
             .as_ref()
             .and_then(wifi_hardware::Hardware::unsupported_line)
-        {
-            canvas.text_centred(width / 2, height.saturating_sub(24), line, 1, ui::DIM);
-        }
-        let (status, colour) = match (self.notice, self.countdown, self.held) {
-            (Some(notice), _, _) => (String::from(notice), ui::ORANGE),
-            (None, Some(seconds), _) => (
-                format!("{} in {seconds}", self.name(&self.items[0])),
-                ui::DIM,
-            ),
-            (None, None, Some(held)) => (String::from(held), ui::DIM),
-            (None, None, None) => return,
+            .map(|_| String::from("Not supported yet"))
+    }
+
+    /// The tiles: the entries, then the Wi-Fi tile when there is one.
+    fn tiles(&self) -> Vec<menu_page::Tile> {
+        let mut tiles: Vec<menu_page::Tile> = self
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::Choice(n, kind) => {
+                    menu_page::choice_tile(&self.choices.entries[*n].name, *kind)
+                }
+                Item::Firmware(entry) => menu_page::firmware_tile(&entry.name),
+            })
+            .collect();
+        tiles.extend(self.wifi_tile().map(|detail| menu_page::wifi_tile(&detail)));
+        tiles
+    }
+
+    /// The tiles under the version, the chosen one lit, then the countdown
+    /// or a notice over the keys ([`menu_page`]). Where the page has no
+    /// room for the holidays' snow.
+    fn draw(&self, canvas: &mut Canvas) -> Vec<Area> {
+        let held = self.not_offered.map(NotOffered::screen).or(self.held);
+        let status = match (self.notice, self.countdown, held) {
+            (Some(notice), _, _) => Some(String::from(notice)),
+            (None, Some(seconds), _) => Some(format!(
+                "Starting {} in {seconds} s \u{b7} press any key to choose",
+                self.name(&self.items[0])
+            )),
+            (None, None, Some(held)) => Some(String::from(held)),
+            (None, None, None) => None,
         };
-        // A status of two lines raises its first line by one row.
-        let lines = status.lines().count();
-        for (n, line) in status.lines().enumerate() {
-            let y = height.saturating_sub(56 + (lines - 1 - n) * 24);
-            canvas.text_centred(width / 2, y, line, 1, colour);
-        }
+        let lines: Vec<(String, u32)> = status.map(|line| (line, ui::WARN)).into_iter().collect();
+        let tiles = self.tiles();
+        let page = menu_page::Page {
+            version: env!("CARGO_PKG_VERSION"),
+            tiles: &tiles,
+            selected: self.selected,
+            lines: &lines,
+            wifi_key: self.wifi_tile().is_some(),
+        };
+        menu_page::draw(canvas, &page);
+        menu_page::snow_free(canvas, &page)
     }
 
     /// The chosen item; `None` without console input.
@@ -541,18 +666,38 @@ impl<'a> Menu<'a> {
         console::release();
         let (screen, font) = Framebuffer::from_firmware().zip(font::console())?;
         let mut canvas = Canvas::new(screen, font);
+        let mut snow = ui::festive().then(|| Snow::new(&canvas));
         loop {
-            self.draw(&mut canvas);
+            let free = self.draw(&mut canvas);
+            if let Some(snow) = &mut snow {
+                snow.page_drawn(&mut canvas, free);
+                snow.fall(&mut canvas);
+            }
             canvas.show();
-            let wait = key(self.countdown.map(|_| TICK));
+            let timeout = self.countdown.map(|_| TICK);
+            let wait = match &mut snow {
+                Some(snow) => key_in_the_snow(timeout, snow, &mut canvas),
+                None => key(timeout),
+            };
             if let Wait::Key(_) = wait {
                 self.countdown = None;
                 self.notice = None;
             }
             let items = self.items.len();
+            // The Wi-Fi tile, when shown, comes after the entries.
+            let tiles = items + usize::from(self.wifi_tile().is_some());
             match wait {
-                Wait::Key(Press::Up) => self.selected = (self.selected + items - 1) % items,
-                Wait::Key(Press::Down) => self.selected = (self.selected + 1) % items,
+                Wait::Key(Press::Up | Press::Left) => {
+                    self.selected = (self.selected + tiles - 1) % tiles
+                }
+                Wait::Key(Press::Down | Press::Right) => {
+                    self.selected = (self.selected + 1) % tiles
+                }
+                Wait::Key(Press::Enter) if self.selected >= items => {
+                    if let Some(pick) = self.wifi_pick() {
+                        return Some(pick);
+                    }
+                }
                 Wait::Key(Press::Enter) => return Some(Pick::Item(self.selected)),
                 Wait::Key(Press::Character(key)) => {
                     let chosen = (0..items).find(|&n| Choices::key(n) == Some(key));
@@ -560,17 +705,10 @@ impl<'a> Menu<'a> {
                         return Some(Pick::Item(chosen));
                     }
                     // The page saves a network on a USB with none yet too.
-                    if matches!(key, 'w' | 'W') {
-                        if self.wifi_offered {
-                            return Some(Pick::Wifi);
-                        }
-                        if let Some(lines) = self
-                            .wifi_hardware
-                            .as_ref()
-                            .and_then(wifi_hardware::Hardware::unavailable)
-                        {
-                            return Some(Pick::Unavailable(lines));
-                        }
+                    if matches!(key, 'w' | 'W')
+                        && let Some(pick) = self.wifi_pick()
+                    {
+                        return Some(pick);
                     }
                 }
                 Wait::Key(_) | Wait::Nothing => {}
@@ -764,8 +902,54 @@ fn menu(volume: &mut FileSystem, choices: &Choices, mut menu: Menu<'_>) -> Optio
 /// What to boot: the chosen entry's options, or `options` (`stela.cfg`).
 /// `held` is why the default boot can only wait for the setup restore, when
 /// it can. `pending` is the disk work decided so far, which the entries'
-/// disks are read with (`selection::ready`).
+/// disks are read with (`selection::ready`). The log names options written
+/// where they are not used ([`unread_options`]).
 pub fn choose(
+    volume: &mut FileSystem,
+    options: Vec<u8>,
+    held: Option<&str>,
+    pending: &Pending,
+) -> Chosen {
+    let stela_cfg = options.clone();
+    let chosen = choose_entry(volume, options, held, pending);
+    unread_options(volume, &stela_cfg, &chosen.options);
+    chosen
+}
+
+/// Say in the log which options are written where this start does not read
+/// them (`options_files`): a file under `\EFI\stela\` of a name Stambha
+/// does not read, and options of `stela.cfg` that the menu entry's own line
+/// in `choices.cfg`, which runs in its place, does not name.
+fn unread_options(volume: &mut FileSystem, stela_cfg: &[u8], chosen: &[u8]) {
+    use stela_boot_core::options_files;
+    let exists = |volume: &mut FileSystem, path: &str| {
+        CString16::try_from(path)
+            .map(PathBuf::from)
+            .is_ok_and(|path| matches!(volume.try_exists(&path), Ok(true)))
+    };
+    let choices = exists(volume, CHOICES_FILE);
+    for name in options_files::MISNAMED {
+        if exists(volume, &format!("\\EFI\\stela\\{name}")) {
+            output::arguments(format_args!(
+                "{}",
+                options_files::misnamed_line(name, choices)
+            ));
+        }
+    }
+    if choices
+        && stela_cfg != chosen
+        && let (Ok(stela_cfg), Ok(chosen)) = (
+            core::str::from_utf8(stela_cfg),
+            core::str::from_utf8(chosen),
+        )
+        && let Some(line) = options_files::left_out_line(stela_cfg, chosen)
+    {
+        output::arguments(format_args!("{line}"));
+    }
+}
+
+/// [`choose`]'s choice.
+fn choose_entry(
     volume: &mut FileSystem,
     options: Vec<u8>,
     held: Option<&str>,
@@ -778,8 +962,11 @@ pub fn choose(
         return options.into();
     };
     let hardware = crate::wifi_menu::hardware();
-    let prefer = prompt_wifi(volume, &choices, &hardware);
     let (disk, found) = startup_disk(volume, &choices, pending);
+    let early = (choices.timeout_seconds != 0)
+        .then(|| Menu::new(&choices, None, (disk.clone(), found), pending));
+    let native = early.as_ref().is_some_and(Menu::starts_native_wifi);
+    let prefer = prompt_wifi(volume, &choices, &hardware, native);
     // The first choice as it starts with no menu, recording a found disk
     // when it is a macOS choice.
     let first = |volume: &mut FileSystem, n: usize| {
@@ -797,7 +984,8 @@ pub fn choose(
     if choices.timeout_seconds == 0 && pressed().is_none() {
         return with_prefer(first(volume, 0), prefer.as_deref()).into();
     }
-    let mut opened = Menu::new(&choices, None, (disk.clone(), found), pending);
+    let mut opened =
+        early.unwrap_or_else(|| Menu::new(&choices, None, (disk.clone(), found), pending));
     if opened.glance
         && !asked()
         && let Some(Item::Choice(n, _)) = opened.items.first()
@@ -815,11 +1003,13 @@ pub fn choose(
 /// the driver starts (`hardware`): with no network set up, or on the one the
 /// earlier boot could not join. Never on a boot that may run with nobody at
 /// the PC (see `wifi_prompt`); a console with no input leaves it at once.
+/// Nor on one that starts macOS by itself with its own Wi-Fi (`native`).
 /// The network chosen there, which `--wifi-prefer` names for this boot.
 fn prompt_wifi(
     volume: &mut FileSystem,
     choices: &Choices,
     hardware: &stela_boot_core::wifi_hardware::Hardware,
+    native: bool,
 ) -> Option<String> {
     use stela_boot_core::{options::DEFAULT_WIFI_KEY, wifi_hardware::Hardware, wifi_prompt};
     let system = choices.entries.iter().find_map(|entry| {
@@ -845,6 +1035,7 @@ fn prompt_wifi(
         held: false,
         no_menu: choices.timeout_seconds == 0,
         network: configured.is_some() || !saved.is_empty(),
+        native,
     };
     let decided = wifi_prompt::decide(&facts);
     output::arguments(format_args!("{}", wifi_prompt::line(&decided)));

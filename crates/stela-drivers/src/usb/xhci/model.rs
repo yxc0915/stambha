@@ -1,5 +1,5 @@
 //! xHCI controller and device models shared by tests across the USB stack.
-pub(crate) use super::bind::{bind, bind_with_provider};
+pub(crate) use super::bind::{AFTER_BOOT_IPHONE, NO_IPHONE_TETHERING, bind, bind_with_provider};
 pub(crate) use super::configuration::tests::{addressed_device, device, ecm};
 pub(crate) use super::configuration::{sanitize, select};
 pub(crate) use super::iso::tests::class_fixture as iso_class_fixture;
@@ -66,6 +66,15 @@ impl Controller {
     /// Record the speed a model device in `slot` was addressed at.
     pub(crate) fn set_slot_speed(&mut self, slot: u8, speed: u8) {
         self.slots[usize::from(slot)].as_mut().unwrap().speed = speed;
+    }
+    /// Turn the boot's iPhone tethering option on or off for a model host;
+    /// the fixture starts with it on, as a boot that asked for it.
+    pub(crate) fn set_iphone_tethering(&mut self, on: bool) {
+        self.iphone_tethering = on;
+    }
+    /// Choose `device`'s configuration as this controller's enumeration does.
+    pub(crate) fn select(&self, device: &mut Device) -> Result<(), &'static str> {
+        super::configuration::select_with_controller(device, Some(self))
     }
     /// Whether failed cancellation poisoned an endpoint.
     pub(crate) fn endpoint_poisoned(&self, slot: u8, dci: usize) -> bool {
@@ -295,6 +304,7 @@ fn address_controller_with_capabilities(
         queued_resets: Vec::new(),
         after_boot: false,
         mass_storage_unused: false,
+        iphone_tethering: true,
         slot_ownership: vec![reset::Ownership::Vacant; 2],
         test_retired_numbers: vec![false; 2],
         power: power::Ledger::new(2),
@@ -1087,6 +1097,36 @@ fn cancellation_controller_with_context(
 /// Mark the boot as handed over, as [`super::Host::poll_after_boot`] does.
 pub(crate) fn boot_ended(controller: &mut Controller) {
     controller.after_boot = true;
+}
+
+/// Bind `device` as one that arrived after boot, with how many steps the
+/// service turns took for it.
+pub(crate) fn bind_after_boot(
+    shared: &Shared,
+    device: &Device,
+    dma: &mut dyn DmaAllocator,
+) -> (Found, usize) {
+    let access = alloc::rc::Rc::new(Access::stepped(shared.clone()));
+    let (a, device) = (access.clone(), device.clone());
+    let mut work = stela_driver_base::stepped::Stepped::new(async move {
+        let mut found = Found::default();
+        super::bind::bind_after_boot_with(&a, &device, &mut found, &[]).await;
+        found
+    });
+    for steps in 1..1_000_000 {
+        if let core::task::Poll::Ready(found) = access.lend(dma, || work.step()) {
+            return (found, steps);
+        }
+    }
+    panic!("the device's start never ended");
+}
+
+/// Mark `device` as one that left the bus, as its host's retirement does.
+pub(crate) fn retire(shared: &Shared, device: &Device) {
+    let mut controller = shared.borrow_mut();
+    let state = controller.slots[usize::from(device.slot)].as_mut().unwrap();
+    state.suspended = true;
+    state.retiring = true;
 }
 
 /// Choose a freshly identified device's configuration, as enumeration does.

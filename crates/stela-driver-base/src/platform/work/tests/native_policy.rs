@@ -716,6 +716,99 @@ fn minimum_sixteen_slot_queue_reserves_foreground_after_general_saturation() {
     assert_eq!(cpu.flags(), 0x202);
 }
 
+/// An ACPI call's dispatcher has not entered the scope Linux tasks need:
+/// a ready task, a due service and queued firmware work all wait for the
+/// next ordinary step, wherever the round robin stands.
+#[test]
+fn a_foreground_call_alone_runs_no_other_ready_task() {
+    for alone in [false, true] {
+        let (executor, f, cpu, dropped) = setup();
+        let r = executor.runtime();
+        let count = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let peers = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let (own, peer) = (
+            Arc::as_ptr(&count) as *mut c_void,
+            Arc::as_ptr(&peers) as *mut c_void,
+        );
+        // The round robin's cursor leaves the foreground task behind.
+        // SAFETY: this test keeps both counters until every callback returned.
+        unsafe { r.queue.execute(Kind::General, count_queued, peer) }.unwrap();
+        assert_eq!(r.step(), Ok(true));
+        assert_eq!(peers.load(Ordering::Relaxed), 1);
+        // SAFETY: as above.
+        unsafe {
+            r.start_service(count_queued, peer).unwrap();
+            r.queue.execute(Kind::General, count_queued, peer).unwrap();
+            r.queue.execute_gpe(count_queued, peer).unwrap();
+        }
+        let deadline = cpu.ticks() + 1_000_000_000;
+        // SAFETY: as above.
+        unsafe {
+            if alone {
+                r.call_foreground_alone(count_queued, own, deadline)
+            } else {
+                r.call_foreground(count_queued, own, deadline)
+            }
+        }
+        .unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        if alone {
+            assert_eq!(peers.load(Ordering::Relaxed), 1);
+        } else {
+            assert!(peers.load(Ordering::Relaxed) > 1);
+        }
+        // Nothing that waited is lost.
+        f.finish();
+        assert_eq!(peers.load(Ordering::Relaxed), 4);
+        drop(executor);
+        assert_eq!(dropped.load(Ordering::Relaxed), 16);
+        assert_eq!(cpu.flags(), 0x202);
+    }
+}
+
 mod protected_gpe;
 
 mod stack_profile;
+
+/// The dispatcher reads where each parked worker left its stack, for a
+/// wait that never ends (the GPU start's `GPU START PARKED` lines): blocked
+/// workers, then the same ones woken and not yet run, each pointer inside
+/// its own stack, at most the asked count.
+#[test]
+fn parked_workers_name_their_saved_stacks() {
+    let (executor, f, _cpu, _dropped) = setup();
+    let r = executor.runtime();
+    let p = Arc::as_ptr(&f) as *mut c_void;
+    assert_eq!(r.parked_stacks::<8>(), Ok([None; 8]));
+    for _ in 0..3 {
+        /* SAFETY: queue retains Scene and all callbacks finish before retirement. */
+        unsafe { r.queue.execute(Kind::General, general, p) }.unwrap();
+    }
+    for _ in 0..16 {
+        if f.blocked.lock().unwrap().len() == 3 {
+            break;
+        }
+        r.step().unwrap();
+    }
+    assert_eq!(f.blocked.lock().unwrap().len(), 3);
+    let parked = r.parked_stacks::<8>().unwrap();
+    let parked: Vec<_> = parked.iter().flatten().copied().collect();
+    assert_eq!(parked.len(), 3);
+    let mut ids: Vec<_> = parked.iter().map(|task| task.context_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 3);
+    for task in &parked {
+        assert!(!task.runnable);
+        assert!(task.stack_pointer < task.stack_end);
+        assert!(task.stack_end - task.stack_pointer < 1 << 20);
+    }
+    // At most the count asked for.
+    assert_eq!(r.parked_stacks::<2>().unwrap().iter().flatten().count(), 2);
+    f.release(None);
+    let woken = r.parked_stacks::<8>().unwrap();
+    assert_eq!(woken.iter().flatten().count(), 3);
+    assert!(woken.iter().flatten().all(|task| task.runnable));
+    f.finish();
+    drop(executor);
+}

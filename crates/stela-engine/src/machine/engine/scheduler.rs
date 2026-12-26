@@ -714,7 +714,6 @@ impl<H: Host, D: Devices> Machine<H, D> {
         };
         // A block the run made hot, once its exit completed and linked.
         self.tier2_after_run();
-        self.release_ephemeral_alias();
         step
     }
 

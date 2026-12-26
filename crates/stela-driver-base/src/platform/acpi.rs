@@ -217,8 +217,10 @@ unsafe extern "C" {
     fn stela_acpi_bound_begin(ticks: u64);
     fn stela_acpi_bound_end(out: *mut RawLocation) -> u8;
     fn stela_acpi_enable_hardware() -> Status;
+    fn stela_acpi_enter_acpi_mode(entered: *mut u8) -> Status;
     fn stela_acpi_initialize_devices() -> Status;
     fn stela_acpi_status_name(status: Status) -> *const c_char;
+    fn stela_acpi_osi_windows() -> u8;
     fn stela_acpi_guard_enter(out: *mut *mut c_void, epoch: *mut u64) -> Status;
     fn stela_acpi_guard_leave(guard: *mut c_void);
     fn stela_acpi_namespace_valid() -> u8;
@@ -298,6 +300,7 @@ unsafe extern "C" {
         setup: RegionSetup,
         context: *mut c_void,
     ) -> Status;
+    fn stela_acpi_set_interpreter_slack(enabled: u8) -> u8;
     #[cfg(test)]
     fn stela_acpi_layout(field: u32) -> u64;
 }
@@ -411,6 +414,19 @@ impl Session {
         self.hardware.set(HardwareState::Enabled);
         Ok(())
     }
+    /// Enter ACPI mode alone, before the EC's `_REG` runs, as Linux does:
+    /// firmware whose `ACPI_ENABLE` handler resets what `_REG` told it and
+    /// its EC would otherwise lose it. True when this call changed the mode.
+    /// [`Self::enable_hardware`] then finds it entered.
+    pub fn enter_acpi_mode(&self) -> Result<bool, Error> {
+        let guard = self.guard()?;
+        let mut entered = 0;
+        // SAFETY: the live session owns ACPICA and the native provider, and
+        // `entered` outlives the call.
+        checked(unsafe { stela_acpi_enter_acpi_mode(&mut entered) })?;
+        guard.check()?;
+        Ok(entered != 0)
+    }
     /// Initialize the namespace's devices without ACPI mode or events, as
     /// an operating system's start does before it looks for devices: `\_INI`,
     /// `\_SB._INI`, `_REG` for the default address spaces, then `_STA` and
@@ -427,6 +443,24 @@ impl Session {
         // SAFETY: the live session owns ACPICA and the native provider.
         checked(unsafe { stela_acpi_initialize_devices() })?;
         guard.check()
+    }
+    /// Run `call` with ACPICA's interpreter slack mode enabled (as Linux's
+    /// `acpi_early_init` sets globally) so real vendor AML that omits an
+    /// explicit `Return` value (e.g. AMD `\_SB.ALIB`) succeeds, restoring
+    /// strict mode on exit.
+    pub fn with_interpreter_slack<T>(&self, call: impl FnOnce() -> T) -> T {
+        struct Restore(u8);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: restoring the exact prior flag on the owning BSP.
+                unsafe {
+                    stela_acpi_set_interpreter_slack(self.0);
+                }
+            }
+        }
+        // SAFETY: the BSP owns the single ACPICA session for this scope.
+        let _restore = Restore(unsafe { stela_acpi_set_interpreter_slack(1) });
+        call()
     }
     /// True only after this provider's C activation succeeded, while its
     /// original namespace remains valid. No caller can manufacture this witness.
@@ -678,6 +712,16 @@ impl Session {
     pub fn namespace_available(&self) -> bool {
         // SAFETY: this live session owns the global native interpreter.
         unsafe { stela_acpi_namespace_valid() != 0 }
+    }
+    /// The latest Windows the firmware asked `_OSI` about, as ACPICA keeps
+    /// it for Linux's `acpi_osi_is_win8` (`acpi_gbl_osi_data`, an
+    /// `ACPI_OSI_WIN_*` value, `0x0C` for "Windows 2012"); 0 where it asked
+    /// of none. Firmware asks mostly in `_INI`, so it is known once
+    /// [`Self::initialize_devices`] or the hardware activation ran it.
+    pub fn osi_windows(&self) -> u8 {
+        // SAFETY: a byte of this live session's interpreter, which its start
+        // clears and its `_OSI` raises under ACPICA's _OSI mutex.
+        unsafe { stela_acpi_osi_windows() }
     }
     fn guard(&self) -> Result<NamespaceGuard<'_>, Error> {
         let mut raw = ptr::null_mut();
@@ -1003,6 +1047,12 @@ pub struct Gpe<'a> {
 pub struct Handle<'a> {
     session: &'a Session,
     raw: *mut c_void,
+}
+impl<'a> Handle<'a> {
+    /// The ACPI session owning this namespace handle.
+    pub fn session(&self) -> &'a Session {
+        self.session
+    }
 }
 impl core::fmt::Debug for Handle<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

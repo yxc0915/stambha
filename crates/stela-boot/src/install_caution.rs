@@ -64,14 +64,14 @@ pub(crate) fn confirmed() -> bool {
 fn draw(canvas: &mut Canvas, caution: &Caution) {
     const LINE: usize = 26;
     let (width, height) = canvas.size();
-    canvas.fill(0, 0, width, height, ui::BACKGROUND);
+    canvas.backdrop();
     let top = canvas.header() + 16;
     let column = width.saturating_sub(32).min(720);
     let left = (width - column) / 2;
     canvas.text(left, top, TITLE, 1, ui::TEXT);
     let glyph = canvas.text_width(" ", 1).max(1);
     let columns = column.saturating_sub(40) / glyph;
-    let reason = wrap(caution.reason, columns);
+    let reason = wrap(&caution.reason, columns);
     let ask = wrap(ASK, columns);
     let card = 24 + (reason.len() + 1 + ask.len()) * LINE;
     let card_top = top + 36;

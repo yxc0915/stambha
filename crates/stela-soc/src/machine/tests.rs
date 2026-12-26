@@ -3490,6 +3490,7 @@ fn sep_native_nonzero_routes_read_firmware_and_preflight_owner_capacity() {
                 observe: false,
                 state: sep::state::Location::Volatile,
                 recovery_policy_nonce: None,
+                current_os: None,
             },
         )
     };
@@ -3648,6 +3649,7 @@ fn sep_rom_accepts_firmware_under_stela_policy_and_reaches_os_active() {
                     observe: false,
                     state: sep::state::Location::Volatile,
                     recovery_policy_nonce: None,
+                    current_os: None,
                 },
             )
             .unwrap();
@@ -4426,10 +4428,12 @@ fn a_gate_store_is_served_in_its_own_pes_step() {
     assert_eq!(*service.0.lock().unwrap(), [(1, 0x1234)]);
 }
 
+mod audio;
 mod data_integration;
 mod passive;
 mod pc_sampler;
 mod trackpad;
+mod wifi_native;
 
 /// Host nanoseconds per modelled NOR SPI register access through a board
 /// shared between PEs, the PIO loop's STATUS read, STATUS write and FIFO

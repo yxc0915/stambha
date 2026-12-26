@@ -29,6 +29,7 @@ use crate::metal::{
         ResourceId, SequenceVertexBuffer, TessellationArguments, TexelArguments,
     },
     capabilities::MAX_BUFFER_BINDINGS,
+    deferred::COMPILING,
     error::{Error, Result, ensure},
     hazard::{RENDER_PASS, Use},
     pass::{AttachmentSlot, ExtendedPlanes, FollowedStencil, RenderPassPlan, RenderingAttachment},
@@ -368,6 +369,17 @@ const ATTACHMENT_PATHS: Barrier = Barrier {
 /// The most bytes of imageblock data a pass allocates.
 const MAX_IMAGEBLOCK_MEMORY: u64 = 1 << 30;
 
+/// Whether a draw whose preparation answered `prepared` draws: one whose
+/// pipeline, or the variant it binds, a job still makes in the background
+/// draws nothing ([`COMPILING`]), and the command buffer goes on.
+fn draws(prepared: Result<()>) -> Result<bool> {
+    match prepared {
+        Ok(()) => Ok(true),
+        Err(COMPILING) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 impl CommandBuffer {
     /// A pass's imageblock data, when it has an `imageblockSampleLength`:
     /// whole tiles of samples, whose contents are undefined until written.
@@ -582,6 +594,24 @@ impl CommandBuffer {
         // What the pass's work may have written; the IOSurface planes'
         // conversions cover only that (`extended_planes`).
         let (drawn, draws_only) = drawn_area(&commands[state.begins[0]..], state.pass.extent);
+        // A pass that drew nothing leaves what Metal did not load as it
+        // was, as an Apple GPU does, rather than clear it
+        // ([`RenderingAttachment::zeroed`](crate::metal::pass::RenderingAttachment::zeroed)).
+        if drawn.is_empty() {
+            let pass = &mut state.pass;
+            for attachment in pass
+                .color
+                .iter_mut()
+                .flatten()
+                .chain(pass.depth.iter_mut())
+                .chain(pass.stencil.iter_mut())
+            {
+                if attachment.zeroed {
+                    attachment.load_op = AttachmentLoadOp::DontCare;
+                    attachment.zeroed = false;
+                }
+            }
+        }
         for (instance, &index) in state.begins.iter().enumerate() {
             commands[index] =
                 Command::BeginRendering(rendering(&state.pass, instance == 0, instance == last));
@@ -634,7 +664,11 @@ impl CommandBuffer {
             let Some(planes) = planes else { continue };
             // A store action set after the pass began decides its end.
             let stores = pass.color[index].as_ref().is_some_and(|color| {
-                !color.memoryless && color.store_op == AttachmentStoreOp::Store
+                if planes.resolved {
+                    color.resolve.is_some() && color.store_action.resolves()
+                } else {
+                    !color.memoryless && color.store_op == AttachmentStoreOp::Store
+                }
             });
             // Another texture over the surface wrote its planes since its
             // device copy was refreshed: the copy holds them again before
@@ -669,16 +703,21 @@ impl CommandBuffer {
             // The staged encodes' areas, which copies move into the planes
             // once every encode of the pass wrote the device copy.
             let mut staged = Vec::new();
+            // The encoding of a surface of one plane writes one address, so
+            // where the surface has a device copy each encode is staged.
+            let one_plane = planes.color != 0 && planes.alpha == 0;
             for &area in areas {
                 let stages = planes.copy.is_some()
-                    && planes.copy_rows.iter().all(Option::is_some)
+                    && planes.copy_rows[0].is_some()
+                    && (one_plane || planes.copy_rows[1].is_some())
                     && !begins
                     && stamp == 0
                     && planes.layers == 1
                     && {
                         let [width, height] = area.map_or(planes.extent, |[_, _, w, h]| [w, h]);
-                        u64::from(width) * u64::from(height)
-                            >= u64::from(ExtendedPlanes::STAGED_TEXELS)
+                        one_plane
+                            || u64::from(width) * u64::from(height)
+                                >= u64::from(ExtendedPlanes::STAGED_TEXELS)
                     };
                 let converted = if stages {
                     staged_conversion(planes, area)?
@@ -2003,7 +2042,9 @@ impl CommandBuffer {
         instance_count: u32,
         base_instance: u32,
     ) -> Result<()> {
-        self.prepare_draw(resolver, primitive)?;
+        if !draws(self.prepare_draw(resolver, primitive))? {
+            return Ok(());
+        }
         if vertex_count == 0 || instance_count == 0 {
             return Ok(());
         }
@@ -2034,7 +2075,9 @@ impl CommandBuffer {
             index_buffer_offset,
             u64::from(index_count) * index_type.bytes(),
         )?;
-        self.prepare_draw(resolver, primitive)?;
+        if !draws(self.prepare_draw(resolver, primitive))? {
+            return Ok(());
+        }
         self.bind_index_buffer(index_type, index_buffer, index_buffer_offset)?;
         if index_count == 0 || instance_count == 0 {
             return Ok(());
@@ -2063,7 +2106,9 @@ impl CommandBuffer {
             "indirect arguments are 4-byte aligned",
         )?;
         let offset = indirect.at(offset, 16)?;
-        self.prepare_draw(resolver, primitive)?;
+        if !draws(self.prepare_draw(resolver, primitive))? {
+            return Ok(());
+        }
         self.amplified(
             resolver,
             Command::DrawIndirect {
@@ -2091,7 +2136,9 @@ impl CommandBuffer {
             "indirect arguments are 4-byte aligned",
         )?;
         let offset = indirect.at(offset, 20)?;
-        self.prepare_draw(resolver, primitive)?;
+        if !draws(self.prepare_draw(resolver, primitive))? {
+            return Ok(());
+        }
         self.bind_index_buffer(index_type, index_buffer, index_buffer_offset)?;
         self.amplified(
             resolver,
@@ -2144,7 +2191,9 @@ impl CommandBuffer {
         instance_count: u32,
         base_instance: u32,
     ) -> Result<()> {
-        self.prepare_patches(resolver, source)?;
+        if !draws(self.prepare_patches(resolver, source))? {
+            return Ok(());
+        }
         if patch_count == 0 || instance_count == 0 {
             return Ok(());
         }
@@ -2172,7 +2221,9 @@ impl CommandBuffer {
             "indirect arguments are 4-byte aligned",
         )?;
         let offset = indirect.at(offset, 16)?;
-        self.prepare_patches(resolver, source)?;
+        if !draws(self.prepare_patches(resolver, source))? {
+            return Ok(());
+        }
         self.patch_draw(
             resolver,
             Command::DrawIndirect {
@@ -2401,11 +2452,22 @@ impl CommandBuffer {
     /// Orders a draw that accesses the `storage` attachments as storage
     /// and writes the `blended` ones through the blend unit.
     pub(super) fn order_attachment_paths(&mut self, storage: u32, blended: u32) -> Result<()> {
+        self.order_paths(
+            storage,
+            blended,
+            crate::metal::capabilities::ordered_blends(),
+        )
+    }
+
+    /// [`Self::order_attachment_paths`], with a barrier between two draws of
+    /// the storage path too if `every`: not left to their interlock.
+    pub(super) fn order_paths(&mut self, storage: u32, blended: u32, every: bool) -> Result<()> {
         let render = render(&mut self.encoder)?;
         let blended = blended & !storage;
         let waits = (0..MAX_COLOR_ATTACHMENTS).any(|index| {
             let path = render.attachment_paths[index];
-            storage & 1 << index != 0 && path == AttachmentPath::Blend
+            storage & 1 << index != 0
+                && (path == AttachmentPath::Blend || every && path == AttachmentPath::Storage)
                 || blended & 1 << index != 0 && path == AttachmentPath::Storage
         });
         if waits {

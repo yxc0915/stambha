@@ -1,11 +1,15 @@
 //! Terminal-only progress; redirected commands keep their ordinary output.
 //! Once the setup wizard has drawn its timeline, each phase continues it: a
 //! running step on the rail, then the finished step it leaves behind.
-use indicatif::{HumanBytes, ProgressBar, ProgressStyle};
+use indicatif::{FormattedDuration, HumanBytes, ProgressBar, ProgressState, ProgressStyle};
 use std::{
+    fmt,
     io::{self, IsTerminal, Read, Write},
     path::Path,
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -39,6 +43,21 @@ fn detail() -> String {
         .unwrap_or_default()
 }
 
+/// The longest time left a bar shows. A step takes hours at most, so a
+/// longer one says that hardly any bytes come: a paused download showed
+/// `ETA 213503982334601d`.
+const LONGEST: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A bar's time left, from its rate's estimate `eta`: indicatif gives zero
+/// before the first bytes, and a near endless one while none come.
+fn left(eta: Duration) -> String {
+    match eta {
+        Duration::ZERO => String::from("ETA --:--:--"),
+        eta if eta > LONGEST => String::from("waiting for data"),
+        eta => format!("ETA {}", FormattedDuration(eta)),
+    }
+}
+
 /// The columns left free at the right edge.
 const MARGIN: &str = "  ";
 
@@ -46,21 +65,37 @@ pub(crate) struct Phase {
     bar: Option<ProgressBar>,
     label: String,
     finished: bool,
+    /// How many times each byte of the step is handled; the bar shows the
+    /// step's own size, so it counts every pass's bytes divided by this.
+    passes: u64,
+    /// The bytes handled over all passes.
+    handled: AtomicU64,
 }
 
 impl Phase {
     pub(crate) fn bytes(label: impl Into<String>, bytes: u64) -> Self {
+        Self::passes(label, bytes, 1)
+    }
+
+    /// A step whose `bytes` are each handled `passes` times, such as
+    /// written and then read back: the bar shows `bytes`, not their sum, so
+    /// a copy never looks larger than what it copies.
+    pub(crate) fn passes(label: impl Into<String>, bytes: u64, passes: u64) -> Self {
+        let passes = passes.max(1);
         let label = label.into();
         let bar = io::stderr().is_terminal().then(|| {
             let template = format!(
                 "{}{{msg}}\n{}{{wide_bar:.173/239}} {{percent:>3}}%  {{bytes}}/{{total_bytes}}  \
-                 {{bytes_per_sec}}  ETA {{eta_precise}}{MARGIN}",
+                 {{bytes_per_sec}}  {{left}}{MARGIN}",
                 step(|rail| &rail.active),
                 detail(),
             );
             let bar = ProgressBar::new(bytes).with_style(
                 ProgressStyle::with_template(&template)
                     .expect("a fixed progress template")
+                    .with_key("left", |state: &ProgressState, out: &mut dyn fmt::Write| {
+                        let _ = out.write_str(&left(state.eta()));
+                    })
                     .progress_chars("█▌░"),
             );
             bar.set_message(label.clone());
@@ -71,6 +106,8 @@ impl Phase {
             bar,
             label,
             finished: false,
+            passes,
+            handled: AtomicU64::new(0),
         }
     }
 
@@ -89,25 +126,62 @@ impl Phase {
             bar,
             label,
             finished: false,
+            passes: 1,
+            handled: AtomicU64::new(0),
         }
+    }
+
+    /// The bar's position for `handled` bytes over all passes.
+    fn shown(&self, handled: u64) -> u64 {
+        handled / self.passes
     }
 
     pub(crate) fn advance(&self, bytes: u64) {
+        let handled = self
+            .handled
+            .fetch_add(bytes, Ordering::Relaxed)
+            .saturating_add(bytes);
         if let Some(bar) = &self.bar {
-            bar.inc(bytes);
+            bar.set_position(self.shown(handled));
         }
     }
 
-    pub(crate) fn position(&self, bytes: u64) {
+    /// Shows `bytes` of a part under way beside the bytes handled so far;
+    /// [`Self::advance`] counts the part once it is whole.
+    pub(crate) fn within(&self, bytes: u64) {
         if let Some(bar) = &self.bar {
-            bar.set_position(bytes);
+            let handled = self.handled.load(Ordering::Relaxed);
+            bar.set_position(self.shown(handled.saturating_add(bytes)));
+        }
+    }
+
+    /// Says after the step's name what it waits for, until none.
+    pub(crate) fn waits(&self, on: Option<&str>) {
+        if let Some(bar) = &self.bar {
+            bar.set_message(match on {
+                Some(on) => format!("{} · {on}", self.label),
+                None => self.label.clone(),
+            });
+        }
+    }
+
+    /// Moves to `bytes` handled over all passes.
+    pub(crate) fn position(&self, bytes: u64) {
+        self.handled.store(bytes, Ordering::Relaxed);
+        if let Some(bar) = &self.bar {
+            bar.set_position(self.shown(bytes));
             bar.reset_eta();
         }
     }
 
+    /// Adds `bytes` to handle over all passes.
     pub(crate) fn add_work(&self, bytes: u64) {
         if let Some(bar) = &self.bar {
-            bar.set_length(bar.length().unwrap_or(0).saturating_add(bytes));
+            bar.set_length(
+                bar.length()
+                    .unwrap_or(0)
+                    .saturating_add(bytes / self.passes),
+            );
         }
     }
 
@@ -293,5 +367,42 @@ mod tests {
         // An empty file has nothing to drop.
         let empty = std::fs::File::create(temp.path().join("empty")).unwrap();
         super::drop_cached(&empty).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod passes_tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_checked_by_reading_back_shows_the_copy_s_own_size() {
+        // 23.84 GiB written then read back showed as 47.68 GiB, more than
+        // the 32 GB stick it fit on.
+        let image = 25_600_000_000;
+        let phase = Phase::passes("Copying macOS to the stick and checking it", image, 2);
+        phase.advance(image);
+        assert_eq!(
+            phase.shown(phase.handled.load(Ordering::Relaxed)),
+            image / 2
+        );
+        phase.advance(image);
+        assert_eq!(phase.shown(phase.handled.load(Ordering::Relaxed)), image);
+        phase.finish();
+    }
+
+    #[test]
+    fn a_paused_download_waits_for_data_with_no_endless_time_left() {
+        assert_eq!(left(Duration::from_secs(3723)), "ETA 01:02:03");
+        assert_eq!(left(Duration::ZERO), "ETA --:--:--");
+        // 213503982334601 days, as a paused download showed.
+        assert_eq!(left(Duration::from_secs(u64::MAX)), "waiting for data");
+    }
+
+    #[test]
+    fn a_single_pass_step_counts_every_byte() {
+        let phase = Phase::bytes("Writing boot files", 100);
+        phase.advance(40);
+        assert_eq!(phase.shown(phase.handled.load(Ordering::Relaxed)), 40);
+        phase.finish();
     }
 }

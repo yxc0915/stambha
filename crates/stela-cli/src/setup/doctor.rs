@@ -31,8 +31,8 @@
 //! becomes a request again (`installed::bundle_repair_again`), so it runs
 //! at the install's next start.
 use super::{
-    CHOICES_PATH, Environment, LOADER_PATH, Record, Reported, Request, apply_install, bundle,
-    check_bundle_revision, describe_install, ecid::Ecid, fix, host::Host, installed,
+    CHOICES_PATH, Environment, LOADER_PATH, Record, Reported, Request, added, apply_install,
+    bundle, check_bundle_revision, describe_install, ecid::Ecid, fix, host::Host, installed,
     interrupted_text, machines, plan_install, publish, read_record, revision_mismatch, sources,
     state, update, write_record,
 };
@@ -44,6 +44,7 @@ use std::{
 };
 use stela_boot_core::chosen_disk::{Search, Stale};
 use stela_loader::{boot_selection, mount_interface, recovery};
+use stela_runtime::pc::storage::DiskKey;
 use {
     stela_formats::apfs, stela_formats::apfs::Container,
     stela_formats::apfs::volume::APFS_VOL_ROLE_UPDATE, stela_formats::payload::ReadAt,
@@ -203,22 +204,25 @@ fn efi_status(environment: &Environment<'_>, record: &Record, report: &mut Repor
     }
     let repair = report.fix("repair");
     let options = fs::read_to_string(record.esp.join("EFI/stela/stela.cfg")).unwrap_or_default();
-    match record.options_text() {
-        Ok(expected) if options != expected => report.problem(format!(
-            "the stick's boot settings differ from its setup: {repair}"
-        )),
-        Ok(_) => {}
+    let choices = fs::read_to_string(record.esp.join(CHOICES_PATH)).ok();
+    // What the user added to either file is no problem, unless this Stambha
+    // does not take it.
+    match added::settings(record, Some(&options), choices.as_deref()) {
+        Ok(expected) => {
+            if !added::same_options(&options, &expected.options) {
+                report.problem(format!(
+                    "the stick's boot settings differ from its setup: {repair}"
+                ));
+            }
+            if !added::same_choices(choices.as_deref(), expected.choices.as_deref()) {
+                report.problem(format!(
+                    "the startup choices differ from the stick's setup: {repair}"
+                ));
+            }
+        }
         Err(error) => report.problem(format!(
             "the stick's boot settings cannot be written: {error:#}"
         )),
-    }
-    let choices = fs::read_to_string(record.esp.join(CHOICES_PATH)).ok();
-    match record.choices_text() {
-        Ok(expected) if choices != expected => report.problem(format!(
-            "the startup choices differ from the stick's setup: {repair}"
-        )),
-        Ok(_) => {}
-        Err(error) => report.problem(format!("the startup choices: {error:#}")),
     }
 }
 
@@ -333,7 +337,9 @@ fn bundle_status(environment: &Environment<'_>, record: &Record, report: &mut Re
             "the boot files{install} are missing, so the stick cannot install macOS: {image}"
         ));
     }
-    if let Some(next) = &record.replacing {
+    if record.replacing.is_some() && !environment.macos_updates {
+        report.problem(super::SWITCH_NOT_FINISHED.into());
+    } else if let Some(next) = &record.replacing {
         report.problem(format!(
             "the switch to macOS {} stopped before its copy was complete, so this stick cannot \
              install macOS until it is: {} finishes it",
@@ -424,10 +430,24 @@ fn parts(count: usize) -> String {
 fn chosen_search(host: &dyn Host, chosen: &str) -> Option<Result<String, Search>> {
     let (serial, guid) = chosen.trim().rsplit_once(':')?;
     let disks = host.disks().ok().filter(|disks| !disks.is_empty())?;
-    let with_serial: Vec<_> = disks
-        .iter()
-        .filter(|d| host.serial(&d.identifier).ok().flatten().as_deref() == Some(serial))
-        .collect();
+    let with_serial: Vec<_> = match DiskKey::of(serial) {
+        DiskKey::Serial(serial) => disks
+            .iter()
+            .filter(|d| host.serial(&d.identifier).ok().flatten().as_deref() == Some(serial))
+            .collect(),
+        // A disk the PC's firmware reported no serial for is named by its
+        // GPT's disk GUID, which this computer's tools do not give: the disk
+        // holding the partition, whose GUID was drawn fresh, stands for it.
+        DiskKey::DiskGuid(_) => disks
+            .iter()
+            .filter(|d| {
+                d.partitions.iter().any(|p| {
+                    host.partition(&p.identifier)
+                        .is_ok_and(|info| info.guid.eq_ignore_ascii_case(guid))
+                })
+            })
+            .collect(),
+    };
     let disk = match with_serial[..] {
         [] => return Some(Err(Search::NoDisk)),
         [disk] => disk,
@@ -1136,6 +1156,9 @@ fn repair_steps(environment: &Environment<'_>, command: &Request) -> Result<Stri
         text,
         "  settings       the boot settings and startup choices as set up"
     )?;
+    super::record::settings(&record)?
+        .added
+        .describe(&mut text)?;
     for line in requested.lines() {
         writeln!(text, "  firmware       {line}")?;
     }

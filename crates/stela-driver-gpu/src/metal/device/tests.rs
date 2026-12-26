@@ -1021,6 +1021,67 @@ fn heaps_refuse_what_a_macs_refuse() {
     }
 }
 
+/// The emptiest heaps 0.6.2 testers' logs name as refused (`GPU HEAP NIL`,
+/// on UHD 630, Iris Xe, Radeon 860M and RTX 3080 and 5070 hosts, most in
+/// iconservicesagent): `heap=524288 resources=1 used=0 largest=524288
+/// asked=526336@0x80 texture Rgba16Float 242x242x1 ... usage=0x5`, and 64
+/// KiB heaps asked for 65,792 bytes. `asked` is the answer
+/// `heapTextureSizeAndAlignWithDescriptor:` gives the guest for that
+/// descriptor, and what the heap counts the texture as, so the guest and
+/// the heap do not disagree: a drawn 242x242 half-float texture pads to
+/// whole 64x32 tiles, 256x256 (512 KiB), and its compression metadata adds
+/// 2 KiB, as the M1 Pro measured ([`crate::metal::heap::apple_texture`]),
+/// whose rule `heaps_refuse_what_a_macs_refuse` pins for these heaps. A
+/// Mac's heap of the uncompressed size refuses it the same way; a heap of
+/// the answered size holds it.
+#[test]
+fn the_logged_empty_heap_refusals_are_a_macs() {
+    let drawn = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+    // Heap size, width, height and the answer the log printed as `asked`.
+    let cases: [(u64, u64, u64, u64); 4] = [
+        (524_288, 242, 242, 526_336),
+        (524_288, 240, 240, 526_336),
+        (65_536, 112, 56, 65_792),
+        (65_536, 66, 36, 65_792),
+    ];
+    let mut device = device();
+    let heap = |device: &mut TestDevice, size| {
+        device
+            .new_heap(&HeapDescriptor {
+                size,
+                options: options(StorageMode::Private),
+                heap_type: HeapType::Automatic,
+                sparse_page_size: SparsePageSize::Size64,
+            })
+            .unwrap()
+    };
+    for (size, width, height, asked) in cases {
+        let mut descriptor = texture(PixelFormat::Rgba16Float, drawn);
+        (descriptor.width, descriptor.height) = (width, height);
+        let label = alloc::format!("{width}x{height} in {size}");
+        assert_eq!(
+            device.heap_texture_size_and_align(&descriptor).unwrap(),
+            SizeAndAlign {
+                size: asked,
+                align: 128
+            },
+            "{label}"
+        );
+        let exact = heap(&mut device, size);
+        assert_eq!(device.heap_usage(exact, 128).unwrap(), (0, size), "{label}");
+        assert_eq!(
+            device.new_heap_texture(exact, &descriptor, None),
+            Err(Error::HeapFull),
+            "{label}"
+        );
+        let answered = heap(&mut device, asked);
+        assert!(
+            device.new_heap_texture(answered, &descriptor, None).is_ok(),
+            "{label}"
+        );
+    }
+}
+
 /// A full automatic heap answers nil as Metal does, which is no shortage
 /// of device memory.
 #[test]
@@ -1313,6 +1374,141 @@ fn fixed_class_indirect_pipelines_draw_triangles_and_report_once() {
     let reported = device.take_unsupported().unwrap();
     assert!(reported.starts_with("GPU-resident point and line draws"));
     assert_eq!(device.take_unsupported(), None);
+}
+
+/// A device whose graphics creations defer to a job, in a call that goes on
+/// without what it makes.
+fn background_device() -> (
+    Device<MockBackend, MockCompiler>,
+    crate::metal::deferred::JobLock,
+) {
+    let mut device = device();
+    let lock = crate::metal::deferred::JobLock {
+        lock: alloc::sync::Arc::new(crate::metal::compiler::CompileLock::new()),
+        relax: core::hint::spin_loop,
+    };
+    let open = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(true));
+    device.backend.graphics_gate = Some(open);
+    device.backend.defer_pipelines(Some(&lock));
+    device.set_background(true);
+    (device, lock)
+}
+
+/// Garvit's first boot of 0.6.5 test 6: two pipelines stayed pending for
+/// nine minutes, with no job left and their draws left out. One answered
+/// while its job ran and drawn with only as a variant is looked for by that
+/// draw, which then draws.
+#[test]
+fn a_variant_draw_finds_the_pipeline_its_job_made_in_the_background() {
+    use crate::metal::deferred::COMPILING;
+    let (mut device, lock) = background_device();
+    let vertex = device.new_function(LIBRARY, "vertex", Some(&[])).unwrap();
+    let fragment = device.new_function(LIBRARY, "fragment", Some(&[])).unwrap();
+    let id = device
+        .new_render_pipeline(&bicubic_request(vertex, fragment))
+        .unwrap();
+    device.set_background(false);
+    assert!(device.render_pipeline_pending(id));
+    let state = device.render_pipeline_state(id).unwrap().id;
+    let draw = |device: &mut Device<_, _>| {
+        device.render_variant(state, [0, 1], PrimitiveTopologyClass::Unspecified)
+    };
+    assert_eq!(draw(&mut device), Err(COMPILING));
+    for job in device.take_background_jobs() {
+        let done = job.run(&lock.lock.hold(lock.relax));
+        device.backend.adopt_job(done);
+        device.note_adopted(1);
+    }
+    let variant = draw(&mut device).unwrap();
+    assert!(!device.render_pipeline_pending(id));
+    assert_ne!(
+        Some(variant),
+        device.render_pipeline_state(id).unwrap().pipeline
+    );
+}
+
+/// A compile that failed in the background, as when memory ran short, is
+/// tried again, and the pipeline draws; a call about to create in its turn
+/// looks for it first.
+#[test]
+fn a_pipeline_that_failed_in_the_background_is_tried_again() {
+    use crate::metal::deferred::COMPILING;
+    let (mut device, lock) = background_device();
+    device.backend.failing_graphics = 1;
+    let vertex = device.new_function(LIBRARY, "vertex", Some(&[])).unwrap();
+    let fragment = device.new_function(LIBRARY, "fragment", Some(&[])).unwrap();
+    let id = device
+        .new_render_pipeline(&bicubic_request(vertex, fragment))
+        .unwrap();
+    device.set_background(false);
+    let state = device.render_pipeline_state(id).unwrap().id;
+    let run = |device: &mut Device<MockBackend, MockCompiler>| {
+        let jobs = device.take_background_jobs();
+        let count = jobs.len();
+        for job in jobs {
+            let done = job.run(&lock.lock.hold(lock.relax));
+            device.backend.adopt_job(done);
+            device.note_adopted(1);
+        }
+        count
+    };
+    let draw = |device: &mut Device<MockBackend, MockCompiler>| {
+        device.render_variant(state, [0; 2], PrimitiveTopologyClass::Unspecified)
+    };
+    assert_eq!(run(&mut device), 1);
+    assert_eq!(draw(&mut device), Err(COMPILING));
+    // Not at once: after two more jobs, of any call.
+    device.note_adopted(1);
+    assert_eq!(draw(&mut device), Err(COMPILING));
+    assert_eq!(run(&mut device), 0);
+    device.note_adopted(1);
+    assert_eq!(draw(&mut device), Err(COMPILING));
+    assert_eq!(run(&mut device), 1);
+    device.note_adopted(1);
+    device.stop_deferring().unwrap();
+    assert!(!device.render_pipeline_pending(id));
+    draw(&mut device).unwrap();
+}
+
+/// A pipeline macOS asks of its archives alone is not answered before they
+/// were looked in: it was, and drew nothing ever after when they lacked it.
+#[test]
+fn a_pipeline_required_of_its_archives_never_goes_on_in_the_background() {
+    let (mut device, _lock) = background_device();
+    let vertex = device.new_function(LIBRARY, "vertex", Some(&[])).unwrap();
+    let fragment = device.new_function(LIBRARY, "fragment", Some(&[])).unwrap();
+    let archive = device.new_archive(&[]).unwrap();
+    let mut request = bicubic_request(vertex, fragment);
+    request.archives = PipelineArchives {
+        searched: [archive].into(),
+        required: true,
+        added_to: None,
+    };
+    assert_eq!(
+        device.new_render_pipeline(&request).err(),
+        Some(crate::metal::compiler::DEFERRED)
+    );
+    assert!(device.take_background_jobs().is_empty());
+}
+
+/// Only a vertex pipeline's compile may wait behind two long ones: an
+/// archive's lookup and a pipeline GPU-resident commands bind are waited
+/// for to their end.
+#[test]
+fn only_a_vertex_pipelines_compile_is_passable() {
+    let mut device = device();
+    let vertex = device.new_function(LIBRARY, "vertex", Some(&[])).unwrap();
+    let fragment = device.new_function(LIBRARY, "fragment", Some(&[])).unwrap();
+    device
+        .new_render_pipeline(&bicubic_request(vertex, fragment))
+        .unwrap();
+    let mut info = device.backend.graphics.last().unwrap().clone();
+    assert!(info.passable());
+    info.indirect_bindable = true;
+    assert!(!info.passable());
+    info.indirect_bindable = false;
+    info.source = PipelineSource::Archived(crate::metal::vulkan::object::PipelineCache(1));
+    assert!(!info.passable());
 }
 
 #[test]
@@ -3305,6 +3501,78 @@ fn framebuffer_reads_of_a_linear_attachment_run_on_its_copy() {
     assert_eq!((order.as_str(), pairs.len()), ("be", 0));
 }
 
+/// A texture made with unknown usage admits every use its format supports,
+/// rendering and framebuffer reads among them: a pipeline that accesses it as
+/// storage draws into it, its raw texels or, where they are a buffer's rows,
+/// its copy. The pass once gave such an attachment neither, and Weather's
+/// command buffer that draws the Moon was refused whole, which left the Moon
+/// card black (#139).
+#[test]
+fn framebuffer_reads_reach_an_attachment_of_unknown_usage() {
+    let mut device = device();
+    assert!(device.capabilities().framebuffer_reads);
+    let shared = options(StorageMode::Shared);
+    let mut descriptor = texture(PixelFormat::Rgba8Unorm, TextureUsage::EMPTY);
+    descriptor.width = 64;
+    descriptor.height = 32;
+    descriptor.options = options(StorageMode::Private);
+    let optimal = device.new_texture(&descriptor).unwrap();
+    let buffer = device.new_buffer(1 << 16, shared).unwrap();
+    descriptor.options = shared;
+    let linear = device
+        .new_texture_from_buffer(buffer, &descriptor, 0, 256)
+        .unwrap();
+    let vertices = device.new_buffer(256, shared).unwrap();
+    let vertices = device.buffer(vertices).unwrap();
+    for target in [optimal, linear] {
+        let mut colors = [None; MAX_COLOR_ATTACHMENTS];
+        colors[0] = Some(AttachmentRequest {
+            texture: target,
+            level: 0,
+            slice: 0,
+            depth_plane: 0,
+            resolve: None,
+            load_action: LoadAction::Clear,
+            store_action: StoreAction::Store,
+            store_action_options: StoreActionOptions::EMPTY,
+            clear: [0.0; 4],
+            surface: None,
+        });
+        let request = RenderPassRequest {
+            color_attachments: colors,
+            depth_attachment: None,
+            depth_resolve_filter: MultisampleDepthResolveFilter::Sample0,
+            stencil_attachment: None,
+            stencil_resolve_filter: MultisampleStencilResolveFilter::Sample0,
+            visibility_result_buffer: None,
+            visibility_result_type: VisibilityResultType::Reset,
+            render_target_array_length: 0,
+            render_target_width: 0,
+            render_target_height: 0,
+            default_raster_sample_count: 0,
+            tile_memory: Default::default(),
+            sample_positions: Vec::new(),
+            rasterization_rate_map: false,
+            counter_samples: Vec::new(),
+        };
+        let mut reads = crate::metal::command_buffer::tests::render_state(1);
+        reads.plan.color_formats[1] = None;
+        reads.interfaces[1].storage_attachments = 1;
+        let mut commands = device.new_command_buffer();
+        device.begin_render(&mut commands, &request).unwrap();
+        commands
+            .set_render_buffer(Stage::Vertex, Some(vertices), 0, 2)
+            .unwrap();
+        commands.set_render_pipeline_state(&reads).unwrap();
+        commands
+            .draw_primitives(&mut device.resolver(), PrimitiveType::Triangle, 0, 3, 1, 0)
+            .unwrap();
+        commands.end_encoding(&mut device.resolver()).unwrap();
+        let serial = device.commit(commands).unwrap();
+        complete(&mut device, serial);
+    }
+}
+
 /// Core Animation's compositor passes on macOS 27: a stored color target
 /// (loaded, or a cleared two-plane extended-range one) beside memoryless
 /// color attachments of other formats that the shader can read, which its
@@ -3906,6 +4174,200 @@ fn a_device_on_a_share_refuses_what_the_share_would_not_hold() {
     device
         .new_buffer(1 << 20, options(StorageMode::Private))
         .unwrap();
+}
+
+/// A discrete GPU's device whose VRAM is full takes this PC's RAM only as
+/// far as the heap can give it: past that it frees the textures it keeps
+/// for reuse, and then refuses, where an MX550 filled the heap and Stela
+/// stopped. What its VRAM holds, and guest RAM it imports, never ask.
+#[test]
+fn a_discrete_gpus_device_takes_past_its_vram_only_what_the_heap_can_give() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static FREE: AtomicU64 = AtomicU64::new(0);
+    let private = options(StorageMode::Private);
+    let mut device = device_on(MockBackend::new());
+    device.spill_memory(256 << 20, || FREE.load(Ordering::Relaxed));
+    let large = TextureDescriptor {
+        width: 4096,
+        height: 4096,
+        ..texture(PixelFormat::Rgba8Unorm, TextureUsage::SHADER_READ)
+    };
+    // The VRAM's 256M, with nothing of the heap free.
+    let first = device.new_texture(&large).unwrap();
+    for _ in 0..3 {
+        device.new_buffer(64 << 20, private).unwrap();
+    }
+    assert_eq!(device.memory().out_of_memory, 0);
+    assert_eq!(
+        device.new_buffer(64 << 20, private).err(),
+        Some(Error::OutOfMemory)
+    );
+    let note = device.take_memory_note().unwrap();
+    assert!(
+        note.ends_with("; past its VRAM the GPU may take 0M more of this PC's RAM"),
+        "{note}"
+    );
+    // A texture kept for reuse makes the room.
+    device.destroy_texture(first).unwrap();
+    assert_eq!(device.memory().recycled.bytes, 64 << 20);
+    device.new_buffer(64 << 20, private).unwrap();
+    assert_eq!(device.memory().recycled.bytes, 0);
+    // With the heap's room the device goes past its VRAM, as before.
+    FREE.store(64 << 20, Ordering::Relaxed);
+    device.new_buffer(64 << 20, private).unwrap();
+}
+
+/// butler.nn's 8 GB PC as its wallpaper was refused (1598 s): Linux at 1196
+/// of 1414 MiB. The estimate refuses 38 MiB more; counted exactly it is
+/// made. With the share nearly full a buffer that fits a free place of the
+/// backend's blocks is still made, and the wallpaper is once the backend
+/// gives an empty block back.
+#[test]
+fn an_8_gb_pcs_device_counts_the_places_its_blocks_have() {
+    use super::share::ShareState;
+    fn state(held: u64) -> Option<ShareState> {
+        Some(ShareState {
+            held: held << 20,
+            limit: 1414 << 20,
+        })
+    }
+    // As many texels as 3454x2160 with its 12 levels.
+    let wallpaper = TextureDescriptor {
+        width: 3454,
+        height: 2880,
+        ..texture(PixelFormat::Bgra8Unorm, TextureUsage::SHADER_READ)
+    };
+    let low = || {
+        let mut backend = MockBackend::new();
+        backend.free_places = Some(30 << 20);
+        backend.spare_bytes = 64 << 20;
+        device_on(backend)
+    };
+    let mut before = device_on(MockBackend::new());
+    before.share_memory(|| state(1196));
+    assert_eq!(before.new_texture(&wallpaper), Err(Error::OutOfMemory));
+    let mut device = low();
+    device.share_low_memory(|| state(1196));
+    device.new_texture(&wallpaper).unwrap();
+    assert_eq!(device.memory().out_of_memory, 0);
+
+    let mut device = low();
+    device.share_low_memory(|| state(1326));
+    device
+        .new_buffer(8 << 20, options(StorageMode::Private))
+        .unwrap();
+    let running = submit(&mut device);
+    complete(&mut device, running);
+    assert_eq!(device.memory().out_of_memory, 0);
+    device.new_texture(&wallpaper).unwrap();
+    let note = device.take_memory_note().unwrap();
+    assert!(
+        note.contains(" spare_blocks=64M and tried again, which succeeded"),
+        "{note}"
+    );
+    assert_eq!(device.new_texture(&wallpaper), Err(Error::OutOfMemory));
+}
+
+/// Guest RAM the device imports is the guest's own pages and takes none of
+/// the share, before and after a buffer takes it: IOSurfaces and no-copy
+/// buffers of twice the share leave its whole room, where they were counted
+/// as the driver's and WindowServer's next texture was refused. Its notes
+/// name them, and once freed they are not subtracted from anything else.
+#[test]
+fn guest_ram_a_device_imports_takes_none_of_the_share() {
+    use super::share::ShareState;
+    fn state() -> Option<ShareState> {
+        Some(ShareState {
+            held: 400 << 20,
+            limit: 1024 << 20,
+        })
+    }
+    let mut device = device_on(MockBackend::new());
+    device.share_memory(state);
+    let import = |device: &mut TestDevice, index: u64| {
+        let ranges = [stela_contracts::gate::MemoryRange {
+            address: 0x1_0000_0000 + index * (256 << 20),
+            bytes: 256 << 20,
+        }];
+        let token = core::num::NonZeroU64::new(index + 1).unwrap();
+        device.import_memory(&ranges, token).unwrap()
+    };
+    // The device opens with memory of its own, before anything is imported.
+    let private = options(StorageMode::Private);
+    let mut own = alloc::vec![device.new_buffer(64 << 20, private).unwrap()];
+    let shared = options(StorageMode::Shared);
+    let mut imported = Vec::new();
+    for index in 0..8 {
+        let memory = import(&mut device, index);
+        imported.push(
+            device
+                .new_imported_buffer(memory, 256 << 20, shared)
+                .unwrap(),
+        );
+    }
+    assert_eq!(device.current_allocated_size(), 2112 << 20);
+    // The share's whole room, as with nothing imported: seven 64M buffers.
+    own.extend((0..6).map(|_| device.new_buffer(64 << 20, private).unwrap()));
+    assert_eq!(
+        device.new_buffer(64 << 20, private).err(),
+        Some(Error::OutOfMemory)
+    );
+    let note = device.take_memory_note().unwrap();
+    assert!(
+        note.ends_with("Linux holds 400M of 1024M beside 2048M of macOS's own memory imported"),
+        "{note}"
+    );
+    // Freeing imports makes no room; freeing the device's own does.
+    for buffer in imported {
+        device.destroy_buffer(buffer).unwrap();
+    }
+    assert_eq!(device.current_allocated_size(), 448 << 20);
+    assert_eq!(
+        device.new_buffer(64 << 20, private).err(),
+        Some(Error::OutOfMemory)
+    );
+    device.destroy_buffer(own.pop().unwrap()).unwrap();
+    device.new_buffer(64 << 20, private).unwrap();
+}
+
+/// Empty blocks alone can pay for the retry. When Linux still counts
+/// their pages, the same retry must respect the share.
+#[test]
+fn freeing_spare_blocks_retries_only_when_the_share_has_room() {
+    use super::share::ShareState;
+    let private = options(StorageMode::Private);
+    let mut device = device_on(MockBackend::new());
+    device.share_memory(|| {
+        Some(ShareState {
+            held: 400 << 20,
+            limit: 1024 << 20,
+        })
+    });
+    let live: u64 = device.backend().live_memory.values().sum();
+    device.backend().memory_limit = Some(live + (16 << 20));
+    device.backend().spare_bytes = 16 << 20;
+    device.new_buffer(65536, private).unwrap();
+    assert_eq!(device.backend().spare_bytes, 0);
+    assert!(
+        device
+            .take_memory_note()
+            .unwrap()
+            .contains("spare_blocks=16M")
+    );
+
+    device.share_memory(|| {
+        Some(ShareState {
+            held: 535 << 20,
+            limit: 544 << 20,
+        })
+    });
+    device.backend().spare_bytes = 16 << 20;
+    assert_eq!(
+        device.new_buffer(65536, private).err(),
+        Some(Error::OutOfMemory)
+    );
+    assert_eq!(device.backend().spare_bytes, 0);
+    assert!(device.backend().waits.is_empty());
 }
 
 /// A device on a share that would refuse an allocation while released
@@ -5942,6 +6404,91 @@ fn an_unsignaled_oom_submission_fails_only_its_command_buffer() {
     );
     assert_eq!(device.take_submit_failure(1, serial), None, "answered once");
     // The device goes on.
+    let next = device.commit_for(1, device.new_command_buffer()).unwrap();
+    device.backend().finish();
+    assert_eq!(device.poll(), Ok(next));
+}
+
+#[test]
+fn a_submission_the_kernel_driver_never_saw_goes_again_before_later_work() {
+    let mut device = device_on(MockBackend::new());
+    let event = device.new_event().unwrap();
+    let semaphore = device.event_semaphore(event).unwrap();
+    device.backend().submit_error = Some(Error::NotTaken);
+    let mut commands = device.new_command_buffer();
+    commands
+        .encode_signal_event(&mut device.resolver(), semaphore, 3)
+        .unwrap();
+    let first = device.commit_for(1, commands).unwrap();
+    assert!(!device.is_lost(), "nothing reached the GPU to lose");
+    assert!(device.backend().submissions.is_empty());
+    assert!(
+        device.holds(),
+        "each poll reaches the device, which retries"
+    );
+    assert_eq!(device.freeable(), first - 1, "what it reads stays");
+    assert_eq!(device.submit_failed_for(1), 0, "it did not fail");
+    // Still not taken: another connection's later work waits behind it.
+    device.backend().submit_error = Some(Error::NotTaken);
+    let second = device.commit_for(2, device.new_command_buffer()).unwrap();
+    assert!(device.backend().submissions.is_empty());
+    assert_eq!(device.wait_event(event, 3, 1), Ok(false), "both go now");
+    let last = |segments: &Vec<crate::metal::command_buffer::Segment>| {
+        *segments.last().unwrap().signals.last().unwrap()
+    };
+    let sent: Vec<u64> = device
+        .backend()
+        .submissions
+        .iter()
+        .map(|segments| last(segments).1)
+        .collect();
+    assert_eq!(sent, [first, second], "each once, in commit order");
+    assert!(device.backend().unpromised.is_empty());
+    device.backend().finish();
+    assert_eq!(device.poll(), Ok(second));
+    assert!(!device.holds());
+    assert_eq!(device.signaled_value(event), Ok(3));
+    assert_eq!(device.take_submit_failure(1, first), None, "it ran whole");
+}
+
+#[test]
+fn a_kernel_driver_that_takes_no_submission_loses_the_device_in_the_end() {
+    let mut device = device_on(MockBackend::new());
+    device.backend().submit_error = Some(Error::NotTaken);
+    device.commit_for(1, device.new_command_buffer()).unwrap();
+    let mut polls = 1;
+    loop {
+        device.backend().submit_error = Some(Error::NotTaken);
+        polls += 1;
+        match device.poll() {
+            Ok(_) => assert!(!device.is_lost() && polls < 100),
+            Err(error) => {
+                assert_eq!(error, Error::DeviceLost);
+                break;
+            }
+        }
+    }
+    assert!(device.is_lost());
+    // Longer than one call into the firmware's AML may hold the boot
+    // processor, at the 400 ms each try waits.
+    assert!(polls * 400 > 10_000, "{polls} tries");
+}
+
+#[test]
+fn a_submission_refused_when_it_goes_again_fails_only_its_command_buffer() {
+    let mut device = device_on(MockBackend::new());
+    device.backend().submit_error = Some(Error::NotTaken);
+    let first = device.commit_for(1, device.new_command_buffer()).unwrap();
+    device.backend().submit_error = Some(Error::OutOfMemory);
+    assert!(device.unsent());
+    // The poll that sent it again does not answer its refusal, which would
+    // lose the device for every connection.
+    assert_eq!(device.poll(), Ok(first), "its completion ends locally");
+    assert!(!device.unsent() && !device.is_lost());
+    assert_eq!(
+        device.take_submit_failure(1, first),
+        Some(Error::OutOfMemory)
+    );
     let next = device.commit_for(1, device.new_command_buffer()).unwrap();
     device.backend().finish();
     assert_eq!(device.poll(), Ok(next));

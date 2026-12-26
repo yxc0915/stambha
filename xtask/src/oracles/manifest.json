@@ -1756,6 +1756,16 @@
   },
   {
     "package": "stela-driver-net",
+    "test": "the_released_image_holds_what_the_bring_up_reads",
+    "source": "crates/stela-driver-net/src/wifi/intel/gen1/tests.rs",
+    "kind": "oracle",
+    "inputs": [
+      "STELA_IWLWIFI_IMAGES"
+    ],
+    "reason": "requires unchanged pinned Intel 3165 firmware"
+  },
+  {
+    "package": "stela-driver-net",
     "test": "unchanged_linux_new_tx_helpers_match_complete_commands_and_byte_counts",
     "source": "crates/stela-driver-net/src/wifi/intel/transmit/tests.rs",
     "kind": "oracle",
@@ -2354,6 +2364,66 @@
     "package": "stela-driver-net",
     "test": "real_8852c_fw_2_passes_check_tables",
     "source": "crates/stela-driver-net/src/wifi/realtek/ax/phy/tests.rs",
+    "kind": "oracle",
+    "inputs": [
+      "STELA_REALTEK_WIFI_IMAGES"
+    ],
+    "reason": "requires STELA_REALTEK_WIFI_IMAGES from pinned linux-firmware"
+  },
+  {
+    "package": "stela-driver-net",
+    "test": "real_8852b_fw_2_bb_init_runs_its_tables",
+    "source": "crates/stela-driver-net/src/wifi/realtek/ax/bb/tests.rs",
+    "kind": "oracle",
+    "inputs": [
+      "STELA_REALTEK_WIFI_IMAGES"
+    ],
+    "reason": "requires STELA_REALTEK_WIFI_IMAGES from pinned linux-firmware"
+  },
+  {
+    "package": "stela-driver-net",
+    "test": "real_8852b_fw_2_calibrates_with_its_own_nctl_table",
+    "source": "crates/stela-driver-net/src/wifi/realtek/ax/phy/tests.rs",
+    "kind": "oracle",
+    "inputs": [
+      "STELA_REALTEK_WIFI_IMAGES"
+    ],
+    "reason": "requires STELA_REALTEK_WIFI_IMAGES from pinned linux-firmware"
+  },
+  {
+    "package": "stela-driver-net",
+    "test": "real_8852b_fw_2_carries_every_phy_table_a_then_b",
+    "source": "crates/stela-driver-net/src/wifi/realtek/ax/phy/tests.rs",
+    "kind": "oracle",
+    "inputs": [
+      "STELA_REALTEK_WIFI_IMAGES"
+    ],
+    "reason": "requires STELA_REALTEK_WIFI_IMAGES from pinned linux-firmware"
+  },
+  {
+    "package": "stela-driver-net",
+    "test": "real_8852b_fw_2_carries_the_tracking_deltas",
+    "source": "crates/stela-driver-net/src/wifi/realtek/ax/rfk_8852b/tssi/tests.rs",
+    "kind": "oracle",
+    "inputs": [
+      "STELA_REALTEK_WIFI_IMAGES"
+    ],
+    "reason": "requires STELA_REALTEK_WIFI_IMAGES from pinned linux-firmware"
+  },
+  {
+    "package": "stela-driver-net",
+    "test": "real_8852b_fw_2_rf_tables_fit_one_page_per_path",
+    "source": "crates/stela-driver-net/src/wifi/realtek/ax/radio/tests.rs",
+    "kind": "oracle",
+    "inputs": [
+      "STELA_REALTEK_WIFI_IMAGES"
+    ],
+    "reason": "requires STELA_REALTEK_WIFI_IMAGES from pinned linux-firmware"
+  },
+  {
+    "package": "stela-driver-net",
+    "test": "real_8852b_fw_2_txpwr_is_sane_on_2g_ch1_and_5g_ch36",
+    "source": "crates/stela-driver-net/src/wifi/realtek/ax/txpwr/tests.rs",
     "kind": "oracle",
     "inputs": [
       "STELA_REALTEK_WIFI_IMAGES"
@@ -5132,6 +5202,54 @@
     "kind": "oracle",
     "inputs": ["STELA_TEST_M2_DT_DIR"],
     "reason": "requires original Mac mini M2 and T602x DeviceTrees in STELA_TEST_M2_DT_DIR"
+  },
+  {
+    "package": "stela-loader",
+    "test": "original_mac_mini_m2_leaves_the_wifi_port_to_its_clients",
+    "source": "crates/stela-loader/src/devices/tests.rs",
+    "kind": "oracle",
+    "inputs": ["STELA_TEST_M2_DT_DIR"],
+    "reason": "requires the original Mac mini M2 DeviceTree (j473ap.adt) in STELA_TEST_M2_DT_DIR"
+  },
+  {
+    "package": "stela-loader",
+    "test": "original_mac_mini_m2_parses_with_its_own_wifi_hardware_presented",
+    "source": "crates/stela-loader/src/devices/tests.rs",
+    "kind": "oracle",
+    "inputs": ["STELA_TEST_M2_DT_DIR"],
+    "reason": "requires the original Mac mini M2 DeviceTree (j473ap.adt) in STELA_TEST_M2_DT_DIR"
+  },
+  {
+    "package": "stela-runtime",
+    "test": "mac_mini_m2_places_without_its_own_wifi_hardware",
+    "source": "crates/stela-runtime/tests/native_wifi_placement.rs",
+    "kind": "oracle",
+    "inputs": ["STELA_TEST_M2_DT_DIR"],
+    "reason": "requires the original Mac mini M2 DeviceTree (j473ap.adt) in STELA_TEST_M2_DT_DIR"
+  },
+  {
+    "package": "stela-runtime",
+    "test": "mac_mini_m2_places_its_own_wifi_hardware",
+    "source": "crates/stela-runtime/tests/native_wifi_placement.rs",
+    "kind": "oracle",
+    "inputs": ["STELA_TEST_M2_DT_DIR"],
+    "reason": "requires the original Mac mini M2 DeviceTree (j473ap.adt) in STELA_TEST_M2_DT_DIR"
+  },
+  {
+    "package": "stela-runtime",
+    "test": "mac_mini_m2_wifi_path_that_does_not_place_falls_back",
+    "source": "crates/stela-runtime/tests/native_wifi_placement.rs",
+    "kind": "oracle",
+    "inputs": ["STELA_TEST_M2_DT_DIR"],
+    "reason": "requires the original Mac mini M2 DeviceTree (j473ap.adt) in STELA_TEST_M2_DT_DIR"
+  },
+  {
+    "package": "stela-runtime",
+    "test": "mac_mini_m2_mounts_with_its_own_wifi_hardware",
+    "source": "crates/stela-runtime/tests/native_wifi_placement.rs",
+    "kind": "oracle",
+    "inputs": ["STELA_TEST_M2_DT_DIR", "STELA_TEST_HPM_IMAGE"],
+    "reason": "requires the original Mac mini M2 DeviceTree (j473ap.adt) in STELA_TEST_M2_DT_DIR and an M2 board's USB-C HPM image in STELA_TEST_HPM_IMAGE"
   },
   {
     "package": "stela-loader",

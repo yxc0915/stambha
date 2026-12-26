@@ -407,6 +407,35 @@ fn country_accepts_world_domain_illegal_status_fallback_from_firmware() {
     if crate::test_process::isolate_model() {
         return;
     }
+    // The world domain itself, and a country the firmware answers with it.
+    for (requested, status) in [(*b"00", 4), (*b"IN", 0), (*b"IN", 2), (*b"IN", 4)] {
+        for cnvi in [true, false] {
+            firmware_answer(requested, *b"00", status, 51, cnvi);
+        }
+    }
+}
+
+/// An AX200 with no network set is asked for the country it last reported,
+/// answers status 4 and keeps it, with or without its channels.
+#[test]
+fn country_the_firmware_already_has_stands_when_it_refuses_to_set_it() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    for country in [*b"00", *b"US"] {
+        for channels in [51, 0] {
+            firmware_answer(country, country, 4, channels, false);
+        }
+    }
+}
+
+fn firmware_answer(
+    requested: [u8; 2],
+    returned: [u8; 2],
+    status: u32,
+    channels: usize,
+    cnvi: bool,
+) {
     let bytes = setup_bytes();
     let catalog = catalog_for(&profile(), Family::Ax200.firmware_name(), &bytes);
     let empty = resources::Catalog::from_handoff(vec![]).unwrap();
@@ -417,7 +446,9 @@ fn country_accepts_world_domain_illegal_status_fallback_from_firmware() {
     let bios_drops = Arc::new(AtomicUsize::new(0));
     let os_drops = Arc::new(AtomicUsize::new(0));
     let mut boot = start(&catalog, &source, &domain, &state, &drops);
-    boot.assume_cnvi_bring_up();
+    if cnvi {
+        boot.assume_cnvi_bring_up();
+    }
     let boot = command_ready(boot, &empty, &source, &domain, &state);
     let init = drive_nvm(boot, &source, &domain, &state);
     let (lari, sequence, entry) = finish_lari(init, &source, &domain, &bios_drops, None);
@@ -458,7 +489,7 @@ fn country_accepts_world_domain_illegal_status_fallback_from_firmware() {
     );
     let os = FixedCountryOs {
         drops: os_drops.clone(),
-        country: fixture_country(*b"00"),
+        country: fixture_country(requested),
     };
     // SAFETY: fixture-only provider for this model epoch.
     let mut country = unsafe { board.begin_country(os) }.unwrap_or_else(|_| panic!("country"));
@@ -467,8 +498,9 @@ fn country_accepts_world_domain_illegal_status_fallback_from_firmware() {
         unsafe { country.advance(&source) }.unwrap(),
         Ax200CountryPhase::Waiting
     );
-    let mut payload = mcc_payload([0, 0], 7, 51);
-    payload[..4].copy_from_slice(&4u32.to_le_bytes());
+    let raw = if returned == *b"00" { [0, 0] } else { returned };
+    let mut payload = mcc_payload(raw, 7, channels);
+    payload[..4].copy_from_slice(&status.to_le_bytes());
     complete(
         &country.board.scan.mcc.setup.lari.radio.initialized.boot,
         &domain,
@@ -485,8 +517,8 @@ fn country_accepts_world_domain_illegal_status_fallback_from_firmware() {
         unsafe { country.advance(&source) }.unwrap(),
         Ax200CountryPhase::MacContextRequired
     );
-    assert_eq!(country.profile().unwrap().country, *b"00");
-    assert_eq!(country.profile().unwrap().status, 4);
+    assert_eq!(country.profile().unwrap().country, returned);
+    assert_eq!(country.profile().unwrap().status, status);
     assert_eq!(country.channels().len(), 51);
     country.stop().unwrap();
     drop(country);

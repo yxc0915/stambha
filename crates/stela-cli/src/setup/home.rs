@@ -59,7 +59,7 @@ impl Stick {
         format!("{}{}", host::DISK_PREFIX, self.disk.identifier)
     }
 
-    /// One line naming it: `STELA · 64.0 GB · /dev/sdb`.
+    /// One line naming it: `SanDisk · 64.0 GB · /dev/sdb`.
     pub(super) fn name(&self) -> String {
         format!(
             "{} · {} · {}",
@@ -91,13 +91,13 @@ impl Stick {
         }
     }
 
-    /// The stick with its state: `STELA · 64.0 GB · /dev/sdb · Stela 0.3.0,
+    /// The stick with its state: `SanDisk · 64.0 GB · /dev/sdb · Stambha 0.6.2,
     /// update available`.
     pub(super) fn line(&self) -> String {
         format!("{} · {}", self.name(), self.summary())
     }
 
-    /// What its record says it installs: `Stela 0.3.0 · Offline · macOS
+    /// What its record says it installs: `Stambha 0.6.2 · Offline · macOS
     /// 27.0.1 (26A434)`.
     fn details(&self) -> Option<String> {
         let record = self.record.as_ref()?;
@@ -176,6 +176,25 @@ pub(super) fn sticks(environment: &Environment<'_>) -> Result<Vec<Stick>> {
     // Sticks that hold or may hold Stela first.
     sticks.sort_by_key(|stick| matches!(stick.state, State::Empty));
     Ok(sticks)
+}
+
+/// Why a disk the user may have plugged in is not among the sticks: those
+/// this computer reports as built in, which setup never offers, whatever
+/// they are. `None` without one.
+fn built_in(environment: &Environment<'_>) -> Result<Option<String>> {
+    let names: Vec<String> = environment
+        .host
+        .disks()?
+        .into_iter()
+        .filter(|disk| !disk.erasable() && disk.bytes != 0)
+        .map(|disk| format!("{} ({})", disk.name, host::bytes_text(disk.bytes)))
+        .collect();
+    Ok((!names.is_empty()).then(|| {
+        format!(
+            "Never offered, because this computer reports them as built in, not as USB: {}.",
+            names.join(", ")
+        )
+    }))
 }
 
 /// What `disk` holds. A record that cannot be read, and an EFI partition
@@ -341,6 +360,11 @@ pub(super) fn run(environment: &Environment<'_>, request: Request) -> Result<()>
         let sticks = sticks(environment)?;
         let (text, due) = report(&sticks);
         print!("{text}");
+        if sticks.is_empty()
+            && let Some(others) = built_in(environment)?
+        {
+            println!("{others}");
+        }
         if !due {
             return Ok(());
         }
@@ -374,6 +398,9 @@ fn look(environment: &Environment<'_>, request: Request) -> Result<()> {
             break sticks;
         }
         ui.warning("No USB stick found. Plug in a stick of 8 GB or more.")?;
+        if let Some(others) = built_in(environment)? {
+            ui.info(&others)?;
+        }
         let rows = super::ui::rows(&[("Look again", ""), ("Quit", "")]);
         if ui.select("Look again?", &rows, 0)? == 1 {
             return quit(ui);
@@ -483,7 +510,7 @@ impl Offers {
         };
         let macos = record
             .filter(|_| settled(stick))
-            .and_then(|record| Some((newer_macos(record)?, record)))
+            .and_then(|record| Some((newer_macos(environment, record)?, record)))
             .map(|(newest, record)| (newest, macos_text(environment, record, newest.build)));
         Self {
             finish_bytes,
@@ -814,10 +841,12 @@ fn update_text(environment: &Environment<'_>, record: Option<&Record>) -> String
 }
 
 /// The newest tested macOS, when it is newer than the one `record`
-/// installs.
-fn newer_macos(record: &Record) -> Option<&'static builds::Build> {
+/// installs and this release changes the stick's macOS
+/// (`Environment::macos_updates`).
+fn newer_macos(environment: &Environment<'_>, record: &Record) -> Option<&'static builds::Build> {
     let newest = builds::DEFAULT;
-    (record.build != newest.build
+    (environment.macos_updates
+        && record.build != newest.build
         && builds::build_major(&record.build) <= builds::build_major(newest.build))
     .then_some(newest)
 }
@@ -828,7 +857,7 @@ fn newer_macos(record: &Record) -> Option<&'static builds::Build> {
 fn offer_macos(environment: &Environment<'_>, request: &Request, volume: &Path) -> Result<()> {
     let ui = environment.ui;
     let record = read_record(environment, volume)?;
-    let Some(newest) = newer_macos(&record) else {
+    let Some(newest) = newer_macos(environment, &record) else {
         return ui.outro(DONE);
     };
     let offer = macos_text(environment, &record, newest.build);

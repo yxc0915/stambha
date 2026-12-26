@@ -288,10 +288,10 @@ fn bundle_header(bundle: &Path) -> Result<String> {
         .map(|path| {
             let name = path
                 .strip_prefix(bundle)?
-                .iter()
-                .map(|component| component.to_str().context("a file name is not UTF-8"))
-                .collect::<Result<Vec<_>>>()?
-                .join("/");
+                .to_str()
+                .context("a file name is not UTF-8")?
+                // The kext writes these inside macOS, whatever host builds it.
+                .replace(std::path::MAIN_SEPARATOR, "/");
             ensure!(
                 name.bytes()
                     .all(|byte| byte.is_ascii_graphic() && byte != b'"' && byte != b'\\'),

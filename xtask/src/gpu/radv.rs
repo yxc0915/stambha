@@ -46,19 +46,22 @@ const USED: &str = "amdgpu ioctls:";
 const SHIM: &str = "src/amd/drm-shim/libamdgpu_noop_drm_shim.so";
 
 mod devices;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod metal;
-#[cfg(not(target_os = "linux"))]
+/// The hosted run loads a shared library and queries a DRM render node, which
+/// Windows has neither of; the names the parent reads stay.
+#[cfg(not(unix))]
 mod metal {
-    use anyhow::{Result, bail};
     use std::path::{Path, PathBuf};
-    pub const REFUSED: &str = "";
-    pub const LACKS: &str = "";
-    pub const LEFT_OUT: &str = "";
-    pub const OPENED: &str = "";
-    pub const CORPUS: &str = "";
-    pub fn run(_library: &Path, _linux: &Path, _corpus: &[PathBuf]) -> Result<()> {
-        bail!("radv metal is only supported on Linux")
+
+    pub(super) const OPENED: &str = "Metal device:";
+    pub(super) const REFUSED: &str = "Metal device refused:";
+    pub(super) const LACKS: &str = "the Vulkan device lacks ";
+    pub(super) const LEFT_OUT: &str = "; the port leaves such a GPU out";
+    pub(super) const CORPUS: &str = "Metal corpus:";
+
+    pub fn run(_library: &Path, _linux: &Path, _corpus: &[PathBuf]) -> anyhow::Result<()> {
+        anyhow::bail!("the hosted RADV test does not run on Windows")
     }
 }
 pub use metal::run as metal;

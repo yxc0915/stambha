@@ -17,11 +17,13 @@
 //!   its new translator takes that spare. Repeating an already-installed
 //!   update replenishes a consumed spare without replacing EFI or boot
 //!   configuration.
-//! - macOS: an installed macOS updates itself: Software Update stages the
-//!   new system on the container's Update volume and sets `boot-command
-//!   upgrade`, which `stela.efi` boots from that volume as iBEC would
-//!   (`stela_loader::upgrade`), and every later boot builds from the
-//!   Preboot volume's new objects. `update os` brings the setup's Install
+//! - macOS: an installed macOS cannot update itself yet. Setup installs it
+//!   as a development board (`J473DEV`), for which Apple's update server
+//!   lists nothing, so Software Update offers no update (asked 2026-12-15:
+//!   27.3 for `J473AP`, no asset for `J473DEV`). `stela.efi` can boot the
+//!   ramdisk of an update staged some other way (`stela_loader::upgrade`),
+//!   but the steps before and after that boot are not complete.
+//!   `update os` brings the setup's Install
 //!   macOS to a new build: the build's install medium and each
 //!   machine's restore bundles, so the USB needs room for both while it runs.
 //!
@@ -114,6 +116,7 @@ pub(super) struct UpdateOptions<'a> {
     pub(super) image_path: &'a Path,
     pub(super) ipsw: Option<&'a Path>,
     pub(super) download_dir: Option<&'a Path>,
+    pub(super) translation_store_bytes: Option<u64>,
     pub(super) dry_run: bool,
     /// `--yes`: put an older Stela on a stick without asking.
     pub(super) yes: bool,
@@ -134,6 +137,7 @@ pub(super) fn update_stela(
         image_path,
         ipsw,
         download_dir,
+        translation_store_bytes,
         dry_run,
         yes,
         skips,
@@ -147,6 +151,19 @@ pub(super) fn update_stela(
     if !dry_run {
         super::release::allow_older(environment, &record, yes, "put the older Stambha on it")?;
     }
+    let store_changed = if let Some(bytes) = translation_store_bytes {
+        let (store, _) = super::translations::choose(
+            environment.host,
+            &[record.volume.as_path()],
+            |_| 0,
+            Some(bytes),
+        )?;
+        let changed = store != record.translations;
+        record.translations = store;
+        changed
+    } else {
+        false
+    };
     let from_generation = record.generation();
     // Restore bundles of the new generation for every machine of the active
     // build while it has an install medium. Where their restore image comes
@@ -214,6 +231,9 @@ pub(super) fn update_stela(
                 text,
                 "  Stambha        {current} is on the stick; this finishes its update"
             )?;
+            super::record::settings(&record)?
+                .added
+                .describe(&mut text)?;
             if dry_run {
                 text.push_str("Dry run: nothing was changed.\n");
                 return Ok(text);
@@ -249,16 +269,22 @@ pub(super) fn update_stela(
         let spare = record
             .translations
             .as_ref()
-            .filter(|store| !store.config_intact() || !store.spare_ready());
+            .filter(|store| !store.config_intact() || !store.spare_ready() || store.needs_grow());
         if spare.is_some() {
             writeln!(text, "  translations   prepare the translation cache")?;
         }
-        if spare.is_some() || !requested.is_empty() {
+        if spare.is_some() || store_changed || !requested.is_empty() {
             if dry_run {
                 text.push_str("Dry run: nothing was changed.\n");
             } else {
                 if let Some(store) = spare {
                     store.publish()?;
+                }
+                if store_changed {
+                    if let Some(store) = &record.translations {
+                        store.grow_packs()?;
+                    }
+                    write_record(&esp, &record)?;
                 }
                 requested.provision(&esp, &image)?;
             }
@@ -273,6 +299,9 @@ pub(super) fn update_stela(
     } else {
         writeln!(text, "  Stambha        {previous} -> {current}")?;
     }
+    super::record::settings(&record)?
+        .added
+        .describe(&mut text)?;
     if let Some(source) = &source {
         writeln!(
             text,
@@ -353,6 +382,9 @@ pub(super) fn update_stela(
     // active. Failure leaves the old loader active.
     if let Some(store) = &record.translations {
         store.publish()?;
+        if store_changed {
+            store.grow_packs()?;
+        }
     }
     super::fdr::prepare(&record, false)?;
     let log = efi::keep_boot_log(environment.host, &esp, image.len() as u64);
@@ -494,6 +526,7 @@ pub(super) fn update_os(
         named,
         accepted,
     } = options;
+    ensure!(environment.macos_updates, super::MACOS_UPDATE_NOT_READY);
     // Everything that can refuse the update comes before any download.
     check_bundle_revision(environment, &record)?;
     let build = match ipsw {
@@ -615,7 +648,17 @@ pub(super) fn update_os(
                 super::create::InstallOptions {
                     build: &build,
                     ipsw: &obtained.path,
-                    bundles: &restore_bundles(&record.install_machines()),
+                    // The update restore too, for "Update macOS, keep my
+                    // files".
+                    bundles: &restore_bundles(&record.install_machines())
+                        .into_iter()
+                        .chain(
+                            record
+                                .install_machines()
+                                .into_iter()
+                                .map(|ecid| (super::bundle::Kind::Update, ecid)),
+                        )
+                        .collect::<Vec<_>>(),
                     additional_bytes: 0,
                 },
             )?;
@@ -654,9 +697,31 @@ pub(super) fn update_os(
     write_record(&record.esp.clone(), &record)?;
     prune(&mut record)?;
     write_record(&record.esp.clone(), &record)?;
-    text.push_str(
-        "Done. An installed macOS keeps updating itself. To install this build on a new or \
-         erased disk, boot the stick and choose Install macOS, which erases that disk.\n",
-    );
+    // The undo journal's files, for "Update macOS, keep my files".
+    let volume = record.volume.clone();
+    let made = super::journal::make(&volume, super::journal::WANTED_BYTES)
+        .or_else(|_| super::journal::make(&volume, super::journal::LEAST_BYTES));
+    match made {
+        Ok(_) => {
+            publish(&mut record)?;
+            write_record(&record.esp.clone(), &record)?;
+            writeln!(
+                text,
+                "Done. To update the installed macOS and keep your files, boot the stick and \
+                 choose \"{}\". It keeps {} GB on the stick to undo the update if anything \
+                 goes wrong, so keep the stick in until the new macOS has started and shut \
+                 down once. To install on an erased disk instead, choose Install macOS.",
+                super::UPDATE_CHOICE,
+                super::journal::bytes(&volume) >> 30
+            )?;
+        }
+        Err(error) => writeln!(
+            text,
+            "Done, but the stick has no room for the files that make an update undoable \
+             ({error:#}), so it cannot update the installed macOS and keep its files. Free \
+             {} GB on it and run this again, or choose Install macOS, which erases the disk.",
+            super::journal::LEAST_BYTES >> 30
+        )?,
+    }
     Ok(text)
 }

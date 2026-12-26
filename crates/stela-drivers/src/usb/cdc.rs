@@ -32,12 +32,19 @@
 //! flight across link calls, and no call waits for the device: a frame
 //! sent while the last is in flight is refused as busy, and a failed
 //! transfer's endpoint reset runs a command or poll per call.
+//!
+//! Remote NDIS ([`rndis`]), the USB tethering link of most Android phones,
+//! moves its frames the same way, each in a packet message: its control
+//! interface (02/02/ff, e0/01/03 or ef/04/01) is set up over the RNDIS
+//! control channel instead of CDC class requests, and the link's address is
+//! the device's 802.3 permanent address.
 pub mod ntb;
+pub mod rndis;
 
 use super::descriptor::{
     DEVICE_TO_HOST, Endpoint, Interface, RECIPIENT_INTERFACE, SET_INTERFACE, TYPE_CLASS, setup,
 };
-use super::xhci::{Device, Operation, Plan, Shared, SlotId, TransferTicket};
+use super::xhci::{Access, Device, Operation, Plan, Shared, SlotId, TransferTicket};
 use crate::{
     Deadline,
     block::BlockError,
@@ -45,6 +52,7 @@ use crate::{
     net::{Link, LinkError, MAX_FRAME, Mac},
 };
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
+use stela_driver_base::stepped::block_on;
 
 pub const COMMUNICATIONS: u8 = 2;
 /// The Ethernet Control Model subclass.
@@ -75,6 +83,8 @@ const NTB16_FORMAT: u16 = 0;
 const CRC_NOT_APPENDED: u16 = 0;
 /// Directed, broadcast and all-multicast frames.
 const FILTER: u16 = 0x04 | 0x08 | 0x02;
+/// Every frame, whatever its destination.
+const PROMISCUOUS: u16 = 0x01;
 const NETWORK_CONNECTION: u8 = 0x00;
 /// An ECM frame's DMA buffer.
 const FRAME_BYTES: usize = 2048;
@@ -91,6 +101,8 @@ enum Model {
     Ecm,
     /// With its functional descriptor's bmNetworkCapabilities.
     Ncm(u8),
+    /// Remote NDIS, a phone's USB tethering.
+    Rndis,
 }
 
 /// How frames travel on the data interface.
@@ -98,12 +110,18 @@ enum Framing {
     Ecm,
     /// NTB16 blocks, with the next OUT block's wSequence.
     Ncm(ntb::Parameters, u16),
+    /// RNDIS packet messages, none longer than the device's
+    /// `max_transfer_size`, and the device's Linux quirks.
+    Rndis(usize, rndis::Quirks),
 }
 
 /// The interfaces and endpoints one adapter uses.
 #[derive(Clone, Debug)]
 pub struct Binding {
     model: Model,
+    /// The control interface's class, subclass and protocol, which name
+    /// an RNDIS device's quirks with its IDs ([`rndis::quirks`]).
+    kind: (u8, u8, u8),
     control: u8,
     data: u8,
     alternate: u8,
@@ -114,6 +132,11 @@ pub struct Binding {
 }
 
 impl Binding {
+    /// Whether the function is RNDIS, a phone's tethering.
+    pub(super) fn rndis(&self) -> bool {
+        matches!(self.model, Model::Rndis)
+    }
+
     /// The data interface and alternate setting selected by this binding.
     pub(super) fn data_setting(&self) -> (u8, u8) {
         (self.data, self.alternate)
@@ -133,18 +156,34 @@ pub(super) fn plan(interface: &Interface, all: &[Interface]) -> Result<Plan, &'s
             .iter()
             .find(|d| d.len() >= bytes && d[1] == CS_INTERFACE && d[2] == kind)
     };
-    let model = match interface.subclass {
-        ECM => Model::Ecm,
-        NCM => Model::Ncm(
+    let model = match (interface.class, interface.subclass) {
+        _ if rndis::matches(interface.class, interface.subclass, interface.protocol) => {
+            Model::Rndis
+        }
+        (COMMUNICATIONS, ECM) => Model::Ecm,
+        (COMMUNICATIONS, NCM) => Model::Ncm(
             descriptor(NCM_FUNCTIONAL, 6)
                 .ok_or("NCM interface without its functional descriptor")?[5],
         ),
         _ => return Err("not a CDC Ethernet interface"),
     };
-    let union = descriptor(UNION, 5).ok_or("CDC Ethernet interface without a Union descriptor")?;
-    let ethernet = descriptor(ETHERNET, 13)
-        .ok_or("CDC Ethernet interface without an Ethernet Networking descriptor")?;
-    let data = union[4];
+    let rndis = matches!(model, Model::Rndis);
+    // Like Linux cdc_ether, an RNDIS function without a Union descriptor
+    // has its data interface next, and needs no Ethernet descriptor: its
+    // address is asked for over the control channel.
+    let data = match descriptor(UNION, 5) {
+        Some(union) => union[4],
+        None if rndis => interface
+            .number
+            .checked_add(1)
+            .ok_or("RNDIS interface without a data interface")?,
+        None => return Err("CDC Ethernet interface without a Union descriptor"),
+    };
+    let mac_string = match rndis {
+        true => 0,
+        false => descriptor(ETHERNET, 13)
+            .ok_or("CDC Ethernet interface without an Ethernet Networking descriptor")?[3],
+    };
     let setting = all
         .iter()
         .find(|i| i.number == data && i.class == DATA_CLASS && i.endpoints.len() >= 2)
@@ -164,16 +203,88 @@ pub(super) fn plan(interface: &Interface, all: &[Interface]) -> Result<Plan, &'s
         .iter()
         .copied()
         .find(|e| e.kind() == 3 && e.is_in());
+    if rndis && notify.is_none() {
+        return Err("RNDIS interface without its status endpoint");
+    }
     Ok(Plan::Ethernet(Binding {
         model,
+        kind: (interface.class, interface.subclass, interface.protocol),
         control: interface.number,
         data,
         alternate: setting.alternate,
-        mac_string: ethernet[3],
+        mac_string,
         input,
         output,
         notify,
     }))
+}
+
+/// An RNDIS function's control channel: encapsulated commands and responses
+/// on EP0, addressed to its control interface.
+struct Encapsulated<'a, 'b> {
+    access: &'a Access<'b>,
+    id: SlotId,
+    control: u16,
+    /// The status endpoint and a buffer for its notification, for a
+    /// device whose commands wait for one ([`rndis::Quirks::poll_status`]).
+    notify: Option<(u8, u64)>,
+}
+
+impl rndis::Channel for Encapsulated<'_, '_> {
+    async fn send(&mut self, message: &[u8]) -> Result<(), BlockError> {
+        let length = u16::try_from(message.len())
+            .map_err(|_| BlockError::Unsupported("RNDIS message above a control transfer"))?;
+        let request = setup(
+            CLASS_INTERFACE,
+            rndis::SEND_ENCAPSULATED_COMMAND,
+            0,
+            self.control,
+            length,
+        );
+        self.access
+            .device_control(self.id, request, message)
+            .await
+            .map(|_| ())
+    }
+
+    async fn response(&mut self) -> Result<Vec<u8>, BlockError> {
+        let request = setup(
+            DEVICE_TO_HOST | CLASS_INTERFACE,
+            rndis::GET_ENCAPSULATED_RESPONSE,
+            0,
+            self.control,
+            rndis::CONTROL_BUFFER_SIZE,
+        );
+        self.access.device_control(self.id, request, &[]).await
+    }
+
+    async fn pause(&mut self) -> Result<(), BlockError> {
+        self.access.minimum_wait(rndis::POLL_US).await
+    }
+
+    /// Linux `rndis_command`'s `usb_interrupt_msg` on the status endpoint.
+    async fn notification(&mut self) -> Result<(), BlockError> {
+        let Some((dci, buffer)) = self.notify else {
+            return Ok(());
+        };
+        // Its transfer waits for up to 5 s, which no service turn may. The
+        // one device that needs it is a home router's USB port.
+        if self.access.stepping() {
+            return Err(BlockError::Unsupported(
+                "RNDIS device with a polled status endpoint, after boot",
+            ));
+        }
+        self.access.with(|host| {
+            host.device(self.id)?
+                .transfer(
+                    dci,
+                    buffer,
+                    rndis::NOTIFICATION_BYTES,
+                    rndis::NOTIFICATION_US,
+                )
+                .map(|_| ())
+        })
+    }
 }
 
 fn parse_mac(text: &str) -> Option<Mac> {
@@ -213,6 +324,9 @@ pub struct UsbNet {
     binding: Binding,
     framing: Framing,
     mac: Mac,
+    /// The device gives frames for any destination address, so the link
+    /// takes another station address.
+    any_station: bool,
     receive: DmaBuffer,
     /// The received frames of an NCM block not yet taken.
     pending: VecDeque<Vec<u8>>,
@@ -234,6 +348,9 @@ pub struct UsbNet {
     /// `rx_errors`.
     rx_dropped: u64,
     pub location: String,
+    /// The phone's maker and name, when the link is a phone's USB
+    /// tethering (RNDIS).
+    pub tethering: Option<String>,
 }
 
 impl UsbNet {
@@ -247,21 +364,87 @@ impl UsbNet {
         binding: Binding,
         dma: &mut dyn DmaAllocator,
     ) -> Result<Self, BlockError> {
-        let (mac, framing) = {
-            let mut host = controller.borrow_mut();
-            let mut c = host.device(device.id)?;
-            let text = device
-                .language
-                .and_then(|language| c.string(language, binding.mac_string))
-                .ok_or(BlockError::Unsupported(
-                    "CDC Ethernet adapter without a MAC address string",
-                ))?;
+        let shared = controller.clone();
+        let mut host = controller.borrow_mut();
+        block_on(Self::start(
+            &Access::blocking(&mut host, Some(dma)),
+            shared,
+            device,
+            binding,
+            false,
+        ))
+    }
+
+    /// [`Self::new`] over `access`, whose waits end steps after boot. A
+    /// `late` adapter, plugged in or turned on while macOS runs, is to carry
+    /// frames for the address macOS already has ([`Self::adopt_station`]):
+    /// a CDC device is asked to pass frames for every address.
+    pub(super) async fn start(
+        access: &Access<'_>,
+        controller: Shared,
+        device: &Device,
+        binding: Binding,
+        late: bool,
+    ) -> Result<Self, BlockError> {
+        let allocate =
+            |bytes: usize, align: usize| access.with_dma(|_, dma| dma.allocate(bytes, align))?;
+        let quirks = rndis::quirks(
+            u16::from_le_bytes([device.descriptor[8], device.descriptor[9]]),
+            u16::from_le_bytes([device.descriptor[10], device.descriptor[11]]),
+            binding.kind,
+        );
+        let mut conversation = rndis::Conversation::with(quirks);
+        let rndis_receive = rndis::receive_size(binding.output.max_packet);
+        // An RNDIS function's status buffer comes before its control
+        // channel, which a device polling its status reads notifications
+        // into; every other model's after its own requests, as before.
+        let early_status = match binding.model {
+            Model::Rndis => Some(allocate(64, 64)?),
+            _ => None,
+        };
+        let notify = binding
+            .notify
+            .filter(|_| quirks.poll_status)
+            .zip(early_status.as_ref())
+            .map(|(endpoint, status)| (endpoint.dci(), status.physical()));
+        let control = u16::from(binding.control);
+        let mut channel = Encapsulated {
+            access,
+            id: device.id,
+            control,
+            notify,
+        };
+        let (mac, framing) = if let Model::Rndis = binding.model {
+            let started = rndis::start(&mut conversation, &mut channel, rndis_receive).await?;
+            // Like the iPhone's: a phone naming no usable unicast address
+            // still gets a link, from an address of its own.
+            let mac = match started.mac.is_valid() {
+                true => started.mac,
+                false => Mac::random(device.location.as_bytes()),
+            };
+            (mac, Framing::Rndis(started.max_transfer, quirks))
+        } else {
+            let text = match device.language {
+                Some(language) => {
+                    access
+                        .device_string(device.id, language, binding.mac_string)
+                        .await
+                }
+                None => None,
+            }
+            .ok_or(BlockError::Unsupported(
+                "CDC Ethernet adapter without a MAC address string",
+            ))?;
             let mac = parse_mac(&text)
                 .ok_or(BlockError::Unsupported("CDC Ethernet MAC address string"))?;
-            let control = u16::from(binding.control);
             // NCM's mode and size requests precede the data setting.
             let framing = match binding.model {
                 Model::Ecm => Framing::Ecm,
+                Model::Rndis => {
+                    return Err(BlockError::Unsupported(
+                        "RNDIS is set up over its control channel",
+                    ));
+                }
                 Model::Ncm(capabilities) => {
                     let request = setup(
                         DEVICE_TO_HOST | CLASS_INTERFACE,
@@ -270,20 +453,20 @@ impl UsbNet {
                         control,
                         ntb::PARAMETER_BYTES as u16,
                     );
-                    let reply = c.control(request, &[])?;
+                    let reply = access.device_control(device.id, request, &[]).await?;
                     let mut parameters =
                         ntb::Parameters::parse(&reply).map_err(BlockError::Unsupported)?;
                     if capabilities & NCM_CRC_MODE != 0 {
                         let request =
                             setup(CLASS_INTERFACE, SET_CRC_MODE, CRC_NOT_APPENDED, control, 0);
-                        c.control(request, &[])?;
+                        access.device_control(device.id, request, &[]).await?;
                     }
                     // NTB16 is the reset default. Like Linux cdc_ncm_init,
                     // explicitly select it when both formats are offered.
                     if parameters.supports_ntb32 {
                         let request =
                             setup(CLASS_INTERFACE, SET_NTB_FORMAT, NTB16_FORMAT, control, 0);
-                        c.control(request, &[])?;
+                        access.device_control(device.id, request, &[]).await?;
                     }
                     if parameters.in_max > NCM_IN_BLOCK {
                         parameters.in_max = NCM_IN_BLOCK;
@@ -299,7 +482,7 @@ impl UsbNet {
                             control,
                             size.len() as u16,
                         );
-                        c.control(request, &size)?;
+                        access.device_control(device.id, request, &size).await?;
                     }
                     Framing::Ncm(parameters, 0)
                 }
@@ -308,6 +491,7 @@ impl UsbNet {
         };
         let (receive_bytes, send_bytes) = match &framing {
             Framing::Ecm => (FRAME_BYTES, FRAME_BYTES),
+            Framing::Rndis(..) => (rndis_receive, FRAME_BYTES),
             Framing::Ncm(parameters, _) => (
                 parameters.in_max,
                 parameters
@@ -326,45 +510,54 @@ impl UsbNet {
         let send_align = send_bytes
             .checked_next_power_of_two()
             .ok_or(BlockError::NoDmaMemory)?;
-        let receive = dma.allocate(receive_bytes, receive_align)?;
-        let send = dma.allocate(send_bytes, send_align)?;
-        let status = dma.allocate(64, 64)?;
+        let receive = allocate(receive_bytes, receive_align)?;
+        let send = allocate(send_bytes, send_align)?;
+        let status = match early_status {
+            Some(status) => status,
+            None => allocate(64, 64)?,
+        };
         // Do not activate the data setting if any bounded DMA allocation failed.
-        {
-            let mut host = controller.borrow_mut();
-            let mut c = host.device(device.id)?;
-            let control = u16::from(binding.control);
-            if binding.alternate != 0 {
-                let request = setup(
-                    1,
-                    SET_INTERFACE,
-                    u16::from(binding.alternate),
-                    u16::from(binding.data),
-                    0,
-                );
-                c.control(request, &[])?;
-            }
-            let filter = match binding.model {
-                Model::Ecm => true,
-                Model::Ncm(capabilities) => capabilities & NCM_PACKET_FILTER != 0,
-            };
-            if filter {
-                let request = setup(
-                    CLASS_INTERFACE,
-                    SET_ETHERNET_PACKET_FILTER,
-                    FILTER,
-                    control,
-                    0,
-                );
-                c.control(request, &[])?;
-            }
+        if binding.alternate != 0 {
+            let request = setup(
+                1,
+                SET_INTERFACE,
+                u16::from(binding.alternate),
+                u16::from(binding.data),
+                0,
+            );
+            access.device_control(device.id, request, &[]).await?;
         }
+        let filter = match binding.model {
+            Model::Ecm => true,
+            Model::Ncm(capabilities) => capabilities & NCM_PACKET_FILTER != 0,
+            // RNDIS sets its filter over its control channel, which
+            // starts its data transfers (Linux generic_rndis_bind).
+            Model::Rndis => {
+                rndis::filter(&mut conversation, &mut channel).await?;
+                false
+            }
+        };
+        if filter {
+            let request = setup(
+                CLASS_INTERFACE,
+                SET_ETHERNET_PACKET_FILTER,
+                FILTER | if late { PROMISCUOUS } else { 0 },
+                control,
+                0,
+            );
+            access.device_control(device.id, request, &[]).await?;
+        }
+        let tethering = matches!(binding.model, Model::Rndis).then(|| device.maker_and_name());
+        // RNDIS_DEFAULT_FILTER holds promiscuous, and a phone's end of the
+        // cable (Linux u_ether) sends every frame it has for this side.
+        let any_station = matches!(binding.model, Model::Rndis) || late && filter;
         Ok(Self {
             controller,
             id: device.id,
             binding,
             framing,
             mac,
+            any_station,
             receive,
             pending: VecDeque::new(),
             send,
@@ -377,7 +570,14 @@ impl UsbNet {
             connected: None,
             rx_dropped: 0,
             location: format!("{} ({})", device.location, device.name()),
+            tethering,
         })
+    }
+
+    /// Whether the device left the bus: its slot is retired for good, and
+    /// plugged in again it is another device.
+    pub fn gone(&self) -> bool {
+        self.controller.borrow().departed(self.id)
     }
 
     /// Takes any NetworkConnection notifications that arrived. A failed
@@ -539,8 +739,25 @@ impl Link for UsbNet {
         self.mac
     }
 
-    /// While an endpoint reset runs, the carrier last reported.
+    fn adopts_station(&self) -> bool {
+        self.any_station
+    }
+
+    /// Nothing is written to the device, which gives every frame.
+    fn adopt_station(&mut self, mac: Mac) -> bool {
+        if !self.any_station || !mac.is_valid() {
+            return false;
+        }
+        self.mac = mac;
+        true
+    }
+
+    /// While an endpoint reset runs, the carrier last reported; none once
+    /// the device left the bus.
     fn carrier(&mut self) -> bool {
+        if self.gone() {
+            return false;
+        }
         match self.advance() {
             Ok(true) => self.notifications().is_ok() && self.connected.unwrap_or(true),
             Ok(false) => self.connected.unwrap_or(true),
@@ -586,6 +803,34 @@ impl Link for UsbNet {
                 *sequence = sequence.wrapping_add(1);
                 self.send.bytes_mut()[..block.len()].copy_from_slice(&block);
                 (block.len(), Some(parameters.out_max))
+            }
+            Framing::Rndis(max_transfer, _) => {
+                let limit = rndis::frame_limit(*max_transfer);
+                let send = self.send.bytes_mut();
+                // A SYN's segment size is lowered to the phone's frame
+                // first, so its connection never sends a frame above it.
+                let length = rndis::encode(frame, send)
+                    .inspect(|length| {
+                        if limit < MAX_FRAME {
+                            rndis::clamp_mss(&mut send[rndis::HEADER..*length], limit);
+                        }
+                    })
+                    .filter(|length| *length <= *max_transfer)
+                    .ok_or_else(|| {
+                        LinkError::Adapter(String::from(
+                            "frame above the phone's RNDIS transfer size",
+                        ))
+                    })?;
+                // usbnet sends no zero-length packet for RNDIS: a message of
+                // whole packets gets one more zero byte, outside its length.
+                let packet = usize::from(self.binding.output.max_packet & 0x7ff).max(1);
+                match length.is_multiple_of(packet) {
+                    true => {
+                        self.send.bytes_mut()[length] = 0;
+                        (length + 1, Some(length + 1))
+                    }
+                    false => (length, None),
+                }
             }
         };
         let output = self.binding.output;
@@ -643,6 +888,15 @@ impl Link for UsbNet {
         let frames = match self.framing {
             Framing::Ecm => Some(alloc::vec![bytes]),
             Framing::Ncm(..) => ntb::decode(bytes).ok(),
+            // rndis_rx_fixup keeps the frames before a damaged message
+            // and counts the rest as one error.
+            Framing::Rndis(..) => {
+                let (frames, damaged) = rndis::decode(bytes);
+                if damaged {
+                    self.rx_dropped = self.rx_dropped.saturating_add(1);
+                }
+                Some(frames)
+            }
         };
         let Some(frames) = frames else {
             self.rx_dropped = self.rx_dropped.saturating_add(1);
@@ -654,7 +908,17 @@ impl Link for UsbNet {
             if frame.len() > MAX_FRAME {
                 self.rx_dropped = self.rx_dropped.saturating_add(1);
             } else if !frame.is_empty() {
-                self.pending.push_back(frame.to_vec());
+                let mut frame = frame.to_vec();
+                if let Framing::Rndis(max_transfer, quirks) = self.framing {
+                    let limit = rndis::frame_limit(max_transfer);
+                    if limit < MAX_FRAME {
+                        rndis::clamp_mss(&mut frame, limit);
+                    }
+                    if quirks.dst_mac_fixup {
+                        rndis::fix_destination(&mut frame, self.mac);
+                    }
+                }
+                self.pending.push_back(frame);
             }
         }
         Ok(self.pending.pop_front())

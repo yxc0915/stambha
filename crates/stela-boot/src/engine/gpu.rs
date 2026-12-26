@@ -564,6 +564,10 @@ fn call_for_work() {
         PUMPS.wakes_held.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    if may_move() && super::host_core::wake_if_sleeping() {
+        PUMPS.woken.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     if may_move() && call_idle_core() {
         PUMPS.woken.fetch_add(1, Ordering::Relaxed);
         return;
@@ -669,27 +673,33 @@ struct MsiSource {
     line: u32,
 }
 
+impl MsiSource {
+    /// Say what the registers read when `step` did not take, and the error
+    /// it is.
+    fn refused(&self, step: &str, readback: function::MsiReadback) -> IrqError {
+        output::arguments(format_args!(
+            "GPU interrupt {}: {step} refused: {readback}\n",
+            self.line
+        ));
+        if readback.failed() {
+            IrqError::FailedRead
+        } else {
+            IrqError::Mask
+        }
+    }
+}
+
 // SAFETY: the function was stopped when claimed, with no route of its own.
 // Nothing here frees: config/capability stay with the registration. A close
 // turns the message off and reads it back before the registry drains the
 // vector, and joins Linux's work for the line (`quiesce`, `synchronize`).
 unsafe impl Source for MsiSource {
     fn mask(&mut self) -> Result<(), IrqError> {
-        let command = self.config.read16(4)?;
-        if command == u16::MAX {
-            return Err(IrqError::FailedRead);
+        let readback = self.msi.mask(&mut self.config)?;
+        if readback.masked() {
+            return Ok(());
         }
-        self.config.write16(4, command | 1 << 10)?;
-        self.msi.disable(&mut self.config)?;
-        let actual = self.config.read16(4)?;
-        let control = self.msi.control(&self.config)?;
-        if actual == u16::MAX || control == u16::MAX {
-            return Err(IrqError::FailedRead);
-        }
-        if actual & (1 << 10) == 0 || control & 1 != 0 {
-            return Err(IrqError::Mask);
-        }
-        Ok(())
+        Err(self.refused("mask", readback))
     }
     /// The function sends no message after this: `mask` turns MSI off and
     /// reads the capability back. That read's completion cannot pass a
@@ -727,14 +737,11 @@ unsafe impl Source for MsiSource {
     }
     unsafe fn unmask(&mut self) -> Result<(), IrqError> {
         self.msi.enable(&mut self.config)?;
-        let control = self.msi.control(&self.config)?;
-        if control == u16::MAX {
-            return Err(IrqError::FailedRead);
+        let readback = self.msi.readback(&self.config)?;
+        if readback.enabled() {
+            return Ok(());
         }
-        if control & 1 == 0 {
-            return Err(IrqError::Mask);
-        }
-        Ok(())
+        Err(self.refused("unmask", readback))
     }
     unsafe fn synchronize(&mut self) -> Result<(), IrqError> {
         unsafe extern "C" {
@@ -824,13 +831,29 @@ struct MsixSource {
     line: u32,
 }
 
+impl MsixSource {
+    /// Say which table word did not take at `step`, and the error it is.
+    fn refused(&self, step: &str, error: msix::Error) -> IrqError {
+        output::arguments(format_args!(
+            "GPU interrupt {}: {step} refused: MSI-X vector {}: {error:x?}; {:x?}, MSI-X on {}\n",
+            self.line,
+            self.index,
+            self.table.layout(),
+            self.table.enabled()
+        ));
+        vector_error(error)
+    }
+}
+
 // SAFETY: as MsiSource's: the vector had no route of its own when its line
 // was given. A close masks the vector's entry and reads it back before the
 // registry drains the vector, and joins Linux's work for the line
 // (`quiesce`, `synchronize`).
 unsafe impl Source for MsixSource {
     fn mask(&mut self) -> Result<(), IrqError> {
-        self.table.mask(self.index).map_err(vector_error)
+        self.table
+            .mask(self.index)
+            .map_err(|error| self.refused("mask", error))
     }
     /// The vector sends no message after this: `mask` sets the entry's mask
     /// bit and reads it back (`msix::Table::mask`). That read's completion
@@ -860,10 +883,12 @@ unsafe impl Source for MsixSource {
         };
         self.table
             .program(self.index, message.address, message.data)
-            .map_err(vector_error)
+            .map_err(|error| self.refused("program", error))
     }
     unsafe fn unmask(&mut self) -> Result<(), IrqError> {
-        self.table.unmask(self.index).map_err(vector_error)
+        self.table
+            .unmask(self.index)
+            .map_err(|error| self.refused("unmask", error))
     }
     unsafe fn synchronize(&mut self) -> Result<(), IrqError> {
         unsafe extern "C" {
@@ -965,7 +990,7 @@ impl function::Host for Device {
                     // A driver that needs every vector (xe asks for exactly
                     // the table's entries) then fails with -ENOSPC.
                     output::arguments(format_args!(
-                        "GPU MSI-X: {wanted} vectors asked, {free} of Stela's {} interrupt lines \
+                        "GPU MSI-X: {wanted} vectors asked, {free} of Stambha's {} interrupt lines \
                          for Linux left, so {count} given\n",
                         stela_linux::service::LINES
                     ));
@@ -1030,8 +1055,8 @@ struct Host {
     image: Arc<kernel_work::ReadOnlyImage>,
     random: RefCell<Seeded>,
     environment: Cell<*const Environment>,
-    /// The memory BARs Stela claimed and the graphics stolen memory the
-    /// firmware reserved for a claimed GPU: all the device memory Linux may
+    /// The memory BARs Stela claimed and the graphics memory the firmware
+    /// reserved for a claimed GPU: all the device memory Linux may
     /// map. A GPU claimed after a failed start adds its own ([`start_more`]).
     bars: RefCell<Vec<Range<u64>>>,
     /// Device mappings' sizes in pages, by address.
@@ -1088,6 +1113,10 @@ impl Host {
 
     fn report(&self, line: core::fmt::Arguments<'_>) {
         use stela_boot_core::repeated_lines::Verdict;
+        // The integrated GPU's clock, for the heartbeat.
+        if INTEGRATED_I915_DRAWS.load(core::sync::atomic::Ordering::Relaxed) {
+            stela_boot_core::gpu_clock::note(line);
+        }
         // A report made while one is being counted is written as it is.
         let verdict = self
             .repeats
@@ -1282,13 +1311,10 @@ impl Platform for Host {
     }
 
     fn map_device(&self, physical: u64, size: usize, write_combining: bool) -> Option<*mut c_void> {
-        let end = physical.checked_add(size as u64)?;
-        if !self
-            .bars
-            .borrow()
-            .iter()
-            .any(|bar| bar.start <= physical && end <= bar.end)
-        {
+        let admitted =
+            stela_boot_core::device_memory::admit(&self.bars.borrow(), physical, size as u64);
+        if let Err(refusal) = admitted {
+            self.report(format_args!("{refusal}"));
             return None;
         }
         let pages = size / PAGE as usize;
@@ -1297,7 +1323,14 @@ impl Platform for Host {
         } else {
             Cache::Uncached
         };
-        let address = self.map(pages, |page| physical + page * PAGE, cache)?;
+        let Some(address) = self.map(pages, |page| physical + page * PAGE, cache) else {
+            self.report(format_args!(
+                "ioremap of {physical:#x}..{:#x} refused: no room in Linux's mapping window or \
+                 its page tables",
+                physical + size as u64
+            ));
+            return None;
+        };
         self.devices.borrow_mut().insert(address as u64, pages);
         Some(address)
     }
@@ -1313,12 +1346,8 @@ impl Platform for Host {
         }
     }
 
-    fn map_pages(&self, physical: &[u64], write_combining: bool) -> Option<*mut c_void> {
-        let cache = if write_combining {
-            Cache::WriteCombining
-        } else {
-            Cache::WriteBack
-        };
+    fn map_pages(&self, physical: &[u64], protection: u64) -> Option<*mut c_void> {
+        let cache = page_window::cache_of(protection);
         self.map(physical.len(), |page| physical[page as usize], cache)
     }
 
@@ -1867,7 +1896,9 @@ fn claim(
     let (mut bars, mut resources) = (Vec::new(), ManuallyDrop::new(Vec::new()));
     let function_bars = function.bars().map_err(ServiceError::Config)?;
     let register_bar = (stack.kernel.registers)(adapter);
-    if let Err(why) = gpu::cold::register_bar(function_bars[register_bar], PAGE) {
+    if let Err(why) =
+        gpu::cold::register_bar(function_bars[register_bar], PAGE, stack.vendor.pci_id())
+    {
         output::arguments(format_args!(
             "GPU {address} register BAR refused: {why:?} BAR{register_bar}={:?}\n",
             function_bars[register_bar]
@@ -2021,8 +2052,9 @@ fn claim(
     if reset {
         // It ended the firmware's picture too, also on a GPU whose driver
         // would have reset it at its probe: a function-local reset comes
-        // first wherever the GPU has one, but on Intel's integrated GPU,
-        // which its driver takes as firmware left it (`Takeover::Driver`).
+        // first wherever the GPU has one, but on Intel's integrated GPU and
+        // AMD's Picasso, which their drivers take as firmware left them
+        // (`Takeover::Driver`).
         screen.end(None);
     }
     match ready.reset() {
@@ -2032,9 +2064,7 @@ fn claim(
         Some(gpu::cold::Reset::Driver) if takeover == gpu::cold::Takeover::Driver => {
             output::arguments(format_args!(
                 "GPU {address}: not reset by the claim{}, left in D0 as the firmware left it: \
-                 {} takes Intel's integrated GPU from the firmware at its probe and resets its \
-                 engines itself, as on Linux, where a reset of the claim's leaves its registers \
-                 reading 0xFFFFFFFF; bus mastering stays off until then; kept {sizes}\n",
+                 {} takes {}; bus mastering stays off until then; kept {sizes}\n",
                 match offers {
                     Some(stela_drivers::bus::pci::ResetMethod::FunctionLevel) => {
                         " though it offers a Function Level Reset"
@@ -2045,6 +2075,14 @@ fn claim(
                     None => "",
                 },
                 offered(stack, adapter).join(" or "),
+                if stack.vendor == gpu::Vendor::Amd {
+                    "Picasso's GPU from the firmware at its probe, as on Linux, where after a \
+                     reset of the claim's its security processor (PSP) loads no firmware"
+                } else {
+                    "Intel's integrated GPU from the firmware at its probe and resets its \
+                     engines itself, as on Linux, where a reset of the claim's leaves its \
+                     registers reading 0xFFFFFFFF"
+                },
             ))
         }
         Some(gpu::cold::Reset::Driver) => output::arguments(format_args!(
@@ -2082,6 +2120,8 @@ fn claim(
         bars.push(region.start..region.start + region.size.max(PAGE));
         resources.push(resource);
     }
+    // No BAR, but device memory Linux may map all the same.
+    bars.extend(identified.direct.iter().cloned());
     let mut views = ManuallyDrop::new(views);
     views
         .check(&mut function)
@@ -2422,6 +2462,27 @@ fn cold_refusal(
 /// boot screen and the log.
 pub(super) use stela_boot_core::gpu_step::Refused;
 
+/// Whether the GPU chosen to draw is an integrated one i915 drives, whose
+/// power the cores share (`stela_boot_core::cpu_balance`).
+pub(super) static INTEGRATED_I915_DRAWS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Keep [`INTEGRATED_I915_DRAWS`] for `drawing`, the census index of the GPU
+/// chosen to draw.
+fn note_drawing(
+    adapters: &[gpu::Adapter],
+    found: &[stela_drivers::gpu::selection::Found],
+    drawing: Option<usize>,
+) {
+    let shares = drawing.is_some_and(|index| {
+        found[index]
+            .stack
+            .is_ok_and(|driven| driven.integrated == Some(true))
+            && GpuStack::select(&adapters[index]).is_ok_and(|stack| stack.kernel.driver == "i915")
+    });
+    INTEGRATED_I915_DRAWS.store(shares, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// What [`claim_all`] chose from, kept for a fallback ([`claim_fallback`]):
 /// the census, each adapter's kind, the selection as it stands, and the GPUs
 /// that could not draw.
@@ -2444,7 +2505,10 @@ impl Census {
         use stela_drivers::gpu::selection::Choice;
         let mut words = Vec::new();
         for (index, adapter) in self.adapters.iter().enumerate() {
-            if !matches!(self.chosen.choices[index], Choice::Left { .. }) {
+            if !matches!(
+                self.chosen.choices[index],
+                Choice::Left { .. } | Choice::Picture { .. }
+            ) {
                 continue;
             }
             let Some(before) = GpuStack::select(adapter).ok().and_then(before::of) else {
@@ -2620,6 +2684,12 @@ pub(super) fn claim_all(
             None => false,
         }
     });
+    // Discrete GPUs are claimed first, so the first that draws is the one.
+    let drawing = chosen.claimed.iter().copied().find(|&index| {
+        chosen.choices[index] == Choice::First
+            && found[index].stack.is_ok_and(|driven| driven.draws)
+    });
+    note_drawing(adapters, &found, drawing);
     for line in stela_boot_core::gpu_step::selection_lines(adapters, &found, &chosen, &refused) {
         output::arguments(format_args!("GPU SELECT {line}\n"));
     }
@@ -2713,6 +2783,7 @@ fn fall_back_census(
     let drawing = after.claimed.iter().copied().find(|&index| {
         after.choices[index] == Choice::First && draws(index) && !census.has_failed(index)
     });
+    note_drawing(&census.adapters, &census.found, drawing);
     let next = Next::of(&before, &after, drawing);
     for (index, stage) in failed {
         output::arguments(format_args!(
@@ -3661,8 +3732,19 @@ pub(super) fn kexts(_hosted_reims: bool) -> Vec<stela_loader::aux_kc::Kext<'stat
     bundles
 }
 
+/// What sizes the display a GPU takes: `--display-size`'s setting, and the
+/// host's RAM, as a PC with 8 GB or less whose integrated GPU draws takes a
+/// smaller size of its panel ([`stela_boot_core::display_choice::choose`]).
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "nvk"), allow(dead_code))]
+pub(super) struct Sizing {
+    pub(super) setting: stela_boot_core::display_choice::Setting,
+    pub(super) ram: stela_boot_core::display_choice::Ram,
+}
+
 /// Takes the display for the GPUs [`open`] bound, in the monitor's own mode
-/// or else the firmware's `screen` size, and opens their Metal services. `firmware` names the PCI
+/// or else the firmware's `screen` size, or the size `size` gives
+/// ([`Sizing`]), and opens their Metal services. `firmware` names the PCI
 /// function that showed the firmware's picture, `None` when there was a
 /// picture whose function is unknown.
 ///
@@ -3671,7 +3753,7 @@ pub(super) fn kexts(_hosted_reims: bool) -> Vec<stela_loader::aux_kc::Kext<'stat
 pub(super) fn serve(
     #[cfg_attr(not(feature = "nvk"), allow(unused_variables))] screen: Option<(usize, usize)>,
     #[cfg_attr(not(feature = "nvk"), allow(unused_variables))] firmware: Option<&str>,
-    #[cfg_attr(not(feature = "nvk"), allow(unused_variables))] size: Option<(u32, u32)>,
+    #[cfg_attr(not(feature = "nvk"), allow(unused_variables))] size: Sizing,
     #[cfg_attr(not(feature = "nvk"), allow(unused_variables))] fallback: &mut Fallback,
 ) {
     #[cfg(feature = "nvk")]
@@ -3682,6 +3764,11 @@ pub(super) fn serve(
             (Some(_), Some(function)) => display::Shown::By(function),
         };
         let wanted = screen.unwrap_or((0, 0));
+        // The level the GPU driver's own backlight holds as it started,
+        // before the display is taken, for [`panel_brightness`]'s line.
+        if let Ok(props) = client::backlight_props() {
+            BACKLIGHT_STARTED.store(u64::from(props.level) + 1, Ordering::Relaxed);
+        }
         display::take(wanted, shown, size);
         let failed = gate::open_service();
         // A stop in a fallback's start stores the USB's log, as one in the
@@ -3691,6 +3778,11 @@ pub(super) fn serve(
                 display::take_from(from, wanted, shown, size);
             })
         });
+        // The display was sized for the GPU that was to draw; an integrated
+        // one that draws in its place may need a smaller one.
+        if let Some(drawing) = gate::served_gpu(0) {
+            super::storage::in_gpu_start(|| display::resize_for(drawing, wanted, size));
+        }
         report_drawer(&errors);
         super::storage::in_gpu_start(|| release_unshown(&errors));
     }
@@ -3947,13 +4039,44 @@ fn report_drawer(errors: &[(usize, String)]) {
     ));
 }
 
-/// When a GPU's display shows on a laptop's built-in panel, set the panel's
-/// brightness through ACPI video, as Linux's ACPI video driver does when it
-/// registers the panel's backlight, which nouveau asks of it where it has
-/// none of its own: the level read back where it is listed and not zero,
-/// else the highest (`stela_drivers::probe::backlight`). The GPU's reset
-/// may have left the backlight at zero, a picture with no light. One line
-/// for each output device, or one saying none was found.
+/// The level the GPU driver's own `BACKLIGHT_RAW` device held before the
+/// display was taken, plus one; zero where none was read ([`serve`]).
+#[cfg(feature = "nvk")]
+static BACKLIGHT_STARTED: AtomicU64 = AtomicU64::new(0);
+
+/// One line of the built-in panel's backlight as the GPU driver brought it
+/// up: the driver that owns it, its level before the display was taken and
+/// after, and its maximum, read from the device's properties alone. Fennec's
+/// laptops went to the lowest brightness as the GPU started, and no line
+/// said which driver set what.
+#[cfg(feature = "nvk")]
+fn report_backlight() {
+    let started = BACKLIGHT_STARTED.load(Ordering::Relaxed).checked_sub(1);
+    let line = match client::backlight_props() {
+        Ok(props) => stela_boot_core::panel_backlight::report(
+            Some(stela_boot_core::panel_backlight::Raw {
+                name: props.name(),
+                owner: props.owner(),
+                max: props.max,
+            }),
+            started.map(|level| level as u32),
+            props.level,
+        ),
+        Err(_) => stela_boot_core::panel_backlight::report(None, None, 0),
+    };
+    output::arguments(format_args!("{line}\n"));
+}
+
+/// When a GPU's display shows on a laptop's built-in panel, choose what
+/// takes its brightness keys as Linux's `acpi_video_get_backlight_type` does
+/// ([`stela_boot_core::panel_backlight::choose`]), one `BACKLIGHT keys` line
+/// saying which and why: the GPU driver's own backlight
+/// ([`native_backlight`]), or ACPI video, whose registration sets the
+/// panel's brightness, which nouveau asks of it where it has none of its
+/// own: the level read back where it is listed and not zero, else the
+/// highest (`stela_drivers::probe::backlight`). The GPU's reset may have
+/// left the backlight at zero, a picture with no light. One line for each
+/// output device, or one saying none was found.
 pub(super) fn panel_brightness(
     #[cfg_attr(not(feature = "nvk"), allow(unused_variables))] acpi: Option<
         &'static super::aml::HostAcpi,
@@ -3961,36 +4084,35 @@ pub(super) fn panel_brightness(
 ) {
     #[cfg(feature = "nvk")]
     {
+        use stela_boot_core::panel_backlight::{self, Control};
         use stela_drivers::probe::backlight::{self, Brightness};
         if !display::panel_shown() {
             return;
         }
-        // With `--panel-backlight`, prefer the GPU driver's own `BACKLIGHT_RAW`
-        // device (e.g. `amdgpu_bl0` for eDP DPCD AUX OLED panels where ACPI
-        // `_BCM` is a no-op). Without it nothing here reads or raises it.
-        if stela_boot_core::panel_backlight::NATIVE.load(core::sync::atomic::Ordering::Relaxed)
-            && let Ok((current, max)) = client::backlight_info()
-            && max > 0
-        {
-            display::set_drm_backlight(true);
-            if current == 0 {
-                match client::backlight_set(max) {
-                    Ok(()) => output::arguments(format_args!(
-                        "DISPLAY panel backlight (DRM): raised 0 -> {max} of {max}; brightness \
-                         keys drive it directly\n"
-                    )),
-                    Err(error) => output::arguments(format_args!(
-                        "DISPLAY panel backlight (DRM): current 0 of {max}, raise refused \
-                         ({error})\n"
-                    )),
-                }
-            } else {
-                output::arguments(format_args!(
-                    "DISPLAY panel backlight (DRM): current {current} of {max}; brightness keys \
-                     drive it directly\n"
-                ));
-            }
+        report_backlight();
+        if acpi.is_some_and(|acpi| acpi.wmi_ec_backlight()) {
+            output::arguments(format_args!(
+                "BACKLIGHT keys: the EC's backlight behind NVIDIA's WMI method takes the \
+                 brightness keys (its HOST NVIDIA WMI-EC backlight line), so the GPU's own is \
+                 left as it is\n"
+            ));
             return;
+        }
+        let props = client::backlight_props().ok();
+        let raw = props.as_ref().map(|props| panel_backlight::Raw {
+            name: props.name(),
+            owner: props.owner(),
+            max: props.max,
+        });
+        let osi_windows = acpi.map_or(0, |acpi| acpi.osi_windows());
+        let asked = panel_backlight::NATIVE.load(core::sync::atomic::Ordering::Relaxed);
+        // ACPI video is taken to have a `_BCM` until its search finds none.
+        let choice = panel_backlight::choose(raw, osi_windows, acpi.is_some(), asked);
+        if choice.control == Control::Native {
+            output::arguments(format_args!("{}\n", choice.line));
+            if native_backlight() {
+                return;
+            }
         }
         let Some(acpi) = acpi else {
             output::arguments(format_args!(
@@ -4018,10 +4140,23 @@ pub(super) fn panel_brightness(
             }
         };
         if outcomes.is_empty() {
+            // Linux's native fallback where ACPI video has no backlight; a
+            // native pick that could not read its level was tried above.
+            if choice.control == Control::AcpiVideo {
+                let fallback = panel_backlight::choose(raw, osi_windows, false, asked);
+                if fallback.control == Control::Native {
+                    output::arguments(format_args!("{}\n", fallback.line));
+                    if native_backlight() {
+                        return;
+                    }
+                }
+            }
             output::arguments(format_args!(
                 "DISPLAY built-in panel: ACPI has no display output with _BCL and _BCM, so \
                  only the GPU driver sets its brightness\n"
             ));
+        } else if choice.control == Control::AcpiVideo {
+            output::arguments(format_args!("{}\n", choice.line));
         }
         for outcome in outcomes {
             let path = outcome.path;
@@ -4045,6 +4180,54 @@ pub(super) fn panel_brightness(
             }
         }
     }
+}
+
+/// The GPU driver's own `BACKLIGHT_RAW` device takes the brightness keys
+/// ([`display::set_drm_backlight`]), its level kept as the firmware or the
+/// user had it unless the panel is dark or near it, which is raised
+/// ([`stela_boot_core::panel_backlight::raised`]). False, with a line, where
+/// its level cannot be read, so ACPI video keeps them.
+#[cfg(feature = "nvk")]
+fn native_backlight() -> bool {
+    let (current, max) = match client::backlight_info() {
+        Ok((current, max)) if max > 0 => (current, max),
+        Ok(_) => {
+            output::arguments(format_args!(
+                "DISPLAY panel backlight (DRM): no levels (max 0), so ACPI video keeps the \
+                 brightness keys\n"
+            ));
+            return false;
+        }
+        Err(error) => {
+            output::arguments(format_args!(
+                "DISPLAY panel backlight (DRM): level unreadable ({error}), so ACPI video keeps \
+                 the brightness keys\n"
+            ));
+            return false;
+        }
+    };
+    display::set_drm_backlight(true);
+    let started = BACKLIGHT_STARTED
+        .load(Ordering::Relaxed)
+        .checked_sub(1)
+        .map(|level| level as u32);
+    match stela_boot_core::panel_backlight::raised(started, current, max) {
+        Some(level) => match client::backlight_set(level) {
+            Ok(()) => output::arguments(format_args!(
+                "DISPLAY panel backlight (DRM): raised {current} -> {level} of {max}; brightness \
+                 keys drive it directly\n"
+            )),
+            Err(error) => output::arguments(format_args!(
+                "DISPLAY panel backlight (DRM): current {current} of {max}, raise to {level} \
+                 refused ({error}); brightness keys drive it directly\n"
+            )),
+        },
+        None => output::arguments(format_args!(
+            "DISPLAY panel backlight (DRM): current {current} of {max}; brightness keys drive it \
+             directly\n"
+        )),
+    }
+    true
 }
 
 /// The adapters among `adapters` that `claimed` holds, which the screen
@@ -5012,6 +5195,7 @@ fn wait_for_child(
     let began_ns = time.now_ns().map_err(environment_error)?;
     let mut steps = 0u64;
     let mut reports = 0u64;
+    let mut parked_told = false;
     loop {
         // SAFETY: runtime is on its dispatcher after real physical return.
         unsafe { threads.dispatcher_step() }.map_err(Error::Threads)?;
@@ -5023,8 +5207,17 @@ fn wait_for_child(
         }
         let now = time.now_ns().map_err(environment_error)?;
         let waited_ms = output::millis_since(began);
+        // Where Linux's tasks wait, once the stage is long past its usual
+        // time and again when it is given up: before a PC that resets in the
+        // hang (cjcdzsc2007's Arrow Lake on battery, after 18-38 s) takes
+        // the answer with it. The report below stores the log.
+        if !parked_told && waited_ms >= PARKED_AFTER_SECONDS * 1000 {
+            parked_told = true;
+            tell_parked(runtime, stage, waited_ms);
+        }
         // The counter bounds the wait too, when Linux's clock stands still.
         if now >= deadline || waited_ms >= START_SECONDS * 1000 {
+            tell_parked(runtime, stage, waited_ms);
             super::storage::store_usb_log_in_gpu_start();
             // A probe left running is no longer the one a stop comes in.
             PROBING.try_with(|probing| *probing = None);
@@ -5041,6 +5234,58 @@ fn wait_for_child(
         }
         runtime.step_or_idle().map_err(environment_error)?;
         steps += 1;
+    }
+}
+
+/// How long a stage of the start waits before the log says where Linux's
+/// tasks wait ([`tell_parked`]): a GPU's probe takes 0.5-1 s on the PCs in
+/// the logs.
+const PARKED_AFTER_SECONDS: u64 = 4;
+
+/// Say where each of Linux's tasks that left its stack to wait waits: the
+/// words of its stack, from where it left it, that lie in this image,
+/// innermost first, which the build's symbols turn into the functions it
+/// waits in (a probe that waits for a completion, a lock or a firmware
+/// answer that never comes). Read between the dispatcher's steps, when no
+/// task runs.
+fn tell_parked(
+    runtime: Pin<&stela_drivers::platform::work::Runtime<SLOTS>>,
+    stage: &str,
+    waited_ms: u64,
+) {
+    const MOST: usize = 16;
+    let parked = match runtime.parked_stacks::<MOST>() {
+        Ok(parked) => parked,
+        Err(error) => {
+            output::arguments(format_args!(
+                "GPU START PARKED after {waited_ms} ms waiting for {stage}: Linux's tasks could \
+                 not be read: {error:?}\n"
+            ));
+            return;
+        }
+    };
+    let mut told = 0;
+    for task in parked.iter().flatten() {
+        // SAFETY: the task's own stack, mapped for the boot, from the
+        // pointer it left at to its end; the task is stopped while the
+        // dispatcher reads it.
+        let offsets =
+            unsafe { output::image_offsets_between(task.stack_pointer, task.stack_end, 40) };
+        output::arguments(format_args!(
+            "GPU START PARKED after {waited_ms} ms waiting for {stage}: task {} ({}) sp={:#x}, \
+             image offsets on its stack, innermost first (symbolize with the build's symbols): \
+             {offsets}\n",
+            task.context_id,
+            if task.runnable { "woken" } else { "blocked" },
+            task.stack_pointer,
+        ));
+        told += 1;
+    }
+    if told == 0 {
+        output::arguments(format_args!(
+            "GPU START PARKED after {waited_ms} ms waiting for {stage}: no Linux task is waiting \
+             on its stack\n"
+        ));
     }
 }
 
@@ -5313,6 +5558,13 @@ pub(super) fn pump_due(calm: Calm) -> bool {
     let Some(since) = ready_since(gpu, now) else {
         return false;
     };
+    // Another core already holds `TURN` and is running Linux right now:
+    // forcing PE 0 out of guest execution would only bounce off
+    // `TURN.try_take()` into `turn_busy`.
+    if TURN.holder().is_some() {
+        PUMPS.deferred.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
     let waited = now.saturating_sub(since);
     let limits = Limits {
         unmasked: gpu.tsc_after(DEFER_UNMASKED_NS),
@@ -6083,7 +6335,7 @@ pub(super) fn slice(ticks: u64) -> u64 {
     };
     let now = host::rdtsc();
     let end = match ready_since(gpu, now) {
-        Some(since) => {
+        Some(since) if TURN.holder().is_none() => {
             let unmasked = since.saturating_add(gpu.tsc_after(DEFER_UNMASKED_NS));
             let longest = since.saturating_add(gpu.tsc_after(DEFER_LONGEST_NS));
             // Every recheck, so that a boot PE that reaches EL0 or waits
@@ -6097,6 +6349,10 @@ pub(super) fn slice(ticks: u64) -> u64 {
                 recheck.min(longest)
             }
         }
+        // Another core is already pumping Linux; recheck at `RECHECK_NS`
+        // rather than clamping to `longest <= now` (which would cut PE 0 to
+        // 1-tick slices while `TURN` is held).
+        Some(_) => now.saturating_add(gpu.tsc_after(RECHECK_NS)),
         None => gpu.next.load(Ordering::Relaxed),
     };
     let left = end.saturating_sub(now);
