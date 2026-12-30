@@ -122,10 +122,14 @@ fn arm_guest_apertures_carry_a_display_query_to_reims() {
     let mut interrupts = InterruptLatch::new();
     let mut access = Access::new(0, 0, &mut interrupts);
     assert_eq!(bus.read(arm.registers, Width::Word, &mut access).unwrap(), 1481000786);
+    assert_eq!(
+        bus.read(arm.registers + 4, Width::Word, &mut access).unwrap(),
+        reims_hosted::INNER_VERSION
+    );
     assert!(bus.read(arm.registers + 2048, Width::Word, &mut access).is_err());
     assert_eq!(bus.read(arm.doorbells, Width::Word, &mut access).unwrap(), 0);
 
-    // Wire v2: a 16-byte GET_DISPLAYS header, then publish its ring producer.
+    // Wire v2 and v3 share the 16-byte GET_DISPLAYS header, then publish its ring producer.
     let submit = arm.region + 256;
     let complete = arm.region + 65536;
     assert_eq!(bus.read(complete, Width::Double, &mut access).unwrap(), 0);

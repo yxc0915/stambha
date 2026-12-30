@@ -35,7 +35,8 @@ fn from_disk(
     partition: alloc::boxed::Box<dyn stela_drivers::block::BlockDevice>,
     options: &mut Options,
     adopt_ecid: bool,
-    bluetooth: bool,
+    bluetooth: Option<stela_soc::machine::UsbBluetooth>,
+    ethernet: Option<[u8; 6]>,
     tsc_hz: u64,
 ) -> Vec<(String, Vec<u8>)> {
     crate::status::begin("Reading macOS's boot files from its disk");
@@ -69,7 +70,7 @@ fn from_disk(
         ),
         ..boot_bundle::Options::default()
     };
-    if bluetooth {
+    if bluetooth.is_some() {
         defaults
             .overlay
             .push(stela_formats::boot_bundle::schema::OverlayProperty {
@@ -118,6 +119,16 @@ fn from_disk(
             volume: options.boot_volume,
             kexts: &kexts,
             adopt_ecid,
+            j473: installed::J473Devices {
+                virtual_serials: true,
+                ethernet,
+                modeled_bt_hci: match bluetooth {
+                    Some(stela_soc::machine::UsbBluetooth::Model) => {
+                        Some(stela_soc::usb::hci::model::address)
+                    }
+                    _ => None,
+                },
+            },
             ..installed::Request::default()
         };
         let mut defaults = defaults;
@@ -615,7 +626,14 @@ fn open_host(
             partition,
             options,
             adopt_ecid,
-            devices.host_bluetooth.is_some(),
+            devices
+                .host_bluetooth
+                .as_ref()
+                .map(bluetooth::HostBluetooth::kind),
+            devices
+                .guest_network
+                .as_ref()
+                .map(|network| network.mac().0),
             handoff.tsc_hz,
         )
     });
@@ -4105,7 +4123,8 @@ fn prepare_hosted_reims(
             counter: host::gpu_signals,
         }
     });
-    let (transport, [registers, region, doorbells]) = work
+    // The outer device's wire version, and the apertures, through whichever way it was opened.
+    let (transport, [registers, region, doorbells], outer_version) = work
         .call_owned(DEVICES_START_US, move || {
             let native = services::Services::new(mmio, remappers, acpi, heap, clock, usb4_approved);
             if let Some(expected_region) = direct_region {
@@ -4116,14 +4135,17 @@ fn prepare_hosted_reims(
                     event_signal,
                 )?;
                 let bases = transport.bases()?;
-                Ok((Some(transport), bases))
+                let version = transport.wire_version();
+                Ok((Some(transport), bases, version))
             } else if retain {
                 let transport =
                     reims_hosted::PciTransport::open_with_signal(&native, address, event_signal)?;
                 let bases = transport.bases()?;
-                Ok((Some(transport), bases))
+                let version = transport.wire_version();
+                Ok((Some(transport), bases, version))
             } else {
-                reims_hosted::PciTransport::probe(&native, address).map(|bases| (None, bases))
+                reims_hosted::PciTransport::probe_wire(&native, address)
+                    .map(|(version, bases)| (None, bases, version))
             }
         })
         .unwrap_or_else(|error| output::fatal(format_args!("hosted Reims probe work: {error}")))
@@ -4138,7 +4160,8 @@ fn prepare_hosted_reims(
         ));
     }
     output::arguments(format_args!(
-        "HOST Reims PCI {address}: wire v2 via BAR0={registers:#x} BAR2={region:#x} BAR4={doorbells:#x}\n"
+        "HOST Reims PCI {address}: wire v{outer_version} (guest told v{}) via BAR0={registers:#x} BAR2={region:#x} BAR4={doorbells:#x}\n",
+        stela_contracts::reims_hosted::INNER_VERSION
     ));
     transport
 }

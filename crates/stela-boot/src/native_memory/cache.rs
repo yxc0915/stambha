@@ -9,6 +9,22 @@ pub(crate) fn verify_writeback(
     bytes: usize,
     table_offset: u64,
 ) -> Result<(), MemoryError> {
+    verify_placement(
+        cpu,
+        start,
+        bytes,
+        table_offset,
+        crate::handoff::Region::default(),
+    )
+}
+
+pub(super) fn verify_placement(
+    cpu: u64,
+    start: u64,
+    bytes: usize,
+    table_offset: u64,
+    bar2: crate::handoff::Region,
+) -> Result<(), MemoryError> {
     use crate::cpu::msr::{MTRR_CAP, MTRR_DEFAULT, MTRR_PHYS_BASE, Msr, PAT};
     use core::arch::{asm, x86_64::__cpuid};
     const VALID: u64 = 1 << 11;
@@ -20,7 +36,7 @@ pub(crate) fn verify_writeback(
     }
     let vendor = __cpuid(0);
     if [vendor.ebx, vendor.edx, vendor.ecx] == [0x6874_7541, 0x6974_6e65, 0x444d_4163] {
-        return verify_amd_writeback(cpu, start, bytes, table_offset);
+        return verify_amd_writeback(cpu, start, bytes, table_offset, bar2);
     }
     // This decoder is checked against Intel's architectural controls. Other
     // vendors need their own routing validation, not an Intel fallback.
@@ -161,14 +177,16 @@ pub(crate) unsafe fn ensure_writeback_mtrr(start: u64, bytes: u64) -> Result<(),
         }
         let size = ((!mask) & address_mask) + 4096;
         let base_addr = base & address_mask;
-        Some(if size.is_power_of_two() && base_addr.is_multiple_of(size) {
-            Ok(Variable {
-                range: base_addr..base_addr + size,
-                kind: base as u8,
-            })
-        } else {
-            Err(MemoryError::CacheAttributeUnavailable)
-        })
+        Some(
+            if size.is_power_of_two() && base_addr.is_multiple_of(size) {
+                Ok(Variable {
+                    range: base_addr..base_addr + size,
+                    kind: base as u8,
+                })
+            } else {
+                Err(MemoryError::CacheAttributeUnavailable)
+            },
+        )
     });
     let policy = Policy {
         enabled: default & MTRR_ENABLE != 0,
@@ -281,6 +299,7 @@ fn verify_amd_writeback(
     physical: u64,
     bytes: usize,
     table_offset: u64,
+    bar2: crate::handoff::Region,
 ) -> Result<(), MemoryError> {
     use crate::native_smp::{firmware, memory_types::Image};
     fn unavailable<E>(_: E) -> MemoryError {
@@ -291,9 +310,13 @@ fn verify_amd_writeback(
     // restores AMD's read-visibility control without changing routing.
     let before = unsafe { firmware::observe_boxed() }.map_err(unavailable)?;
     let image = Image::from_snapshot(&before).map_err(unavailable)?;
-    image
-        .writeback_ram(physical, bytes as u64)
-        .map_err(unavailable)?;
+    // TOM2 and RAM MTRRs do not describe the PCI BAR. Still verify the
+    // translation, PAT selection and stable processor state on every core.
+    if !bar2.matches_reims_bar2(physical, bytes as u64) {
+        image
+            .writeback_ram(physical, bytes as u64)
+            .map_err(unavailable)?;
+    }
     if !before.pat_valid || before.apic_id().is_none() {
         return Err(MemoryError::CacheAttributeUnavailable);
     }
