@@ -406,6 +406,19 @@ pub(crate) unsafe fn qualify_reserved_writeback(
     cache::verify_writeback(cpu, physical, bytes, SOURCE.table_offset())
 }
 
+/// Verify a guest mapping, including the hosted graphics aperture.
+///
+/// # Safety
+/// As for qualify_reserved_writeback, with bar2 taken from the loader handoff.
+pub(crate) unsafe fn qualify_guest_mapping(
+    cpu: u64,
+    physical: u64,
+    bytes: usize,
+    bar2: crate::handoff::Region,
+) -> Result<(), MemoryError> {
+    cache::verify_placement(cpu, physical, bytes, SOURCE.table_offset(), bar2)
+}
+
 /// Ensure a naturally aligned host range (such as hosted Reims BAR2) has a
 /// Write-Back variable MTRR on the BSP before platform/AP capture.
 ///

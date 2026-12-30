@@ -40,6 +40,7 @@ pub struct PciTransport {
     doorbells: Mapping,
     hosted_irq: bool,
     guest_ram_mapped: bool,
+    wire_version: u64,
     event_signal: Option<fn() -> u64>,
     _attachment: Option<Attachment>,
     _function: Function<OwnedConfig>,
@@ -194,18 +195,29 @@ impl PciTransport {
             doorbells,
             hosted_irq,
             guest_ram_mapped: false,
+            wire_version: 0,
             event_signal,
             _attachment: attachment,
             _function: function,
         };
-        reims_hosted::validate_wire(&mut transport)
+        transport.wire_version = reims_hosted::validate_wire(&mut transport)
             .map_err(|error| refuse!("Reims graphics wire: {error}", ?error))?;
         Ok(transport)
     }
 
-    /// Verify the mapped wire and report its host apertures in a diagnostic boot.
-    pub fn probe(services: &dyn NativeServices, address: Address) -> Result<[u64; 3], Refusal> {
+    /// Outer wire version read from register 4 when the transport opened.
+    pub fn wire_version(&self) -> u64 {
+        self.wire_version
+    }
+
+    /// Verify the mapped wire and report its outer wire version and host
+    /// apertures in a diagnostic boot.
+    pub fn probe_wire(
+        services: &dyn NativeServices,
+        address: Address,
+    ) -> Result<(u64, [u64; 3]), Refusal> {
         let mut transport = Self::open(services, address)?;
+        let version = transport.wire_version;
         let bases = transport.bases();
         if let Some(region) = &mut transport.region {
             // SAFETY: this transport has only read its wire registers; no
@@ -219,7 +231,12 @@ impl PciTransport {
             unsafe { mapping.retire() }
                 .map_err(|error| refuse!("retire Reims PCI BAR: {error}", ?error))?;
         }
-        bases
+        bases.map(|bases| (version, bases))
+    }
+
+    /// Verify the mapped wire and report its host apertures in a diagnostic boot.
+    pub fn probe(services: &dyn NativeServices, address: Address) -> Result<[u64; 3], Refusal> {
+        Self::probe_wire(services, address).map(|(_, bases)| bases)
     }
 
     pub fn bases(&self) -> Result<[u64; 3], Refusal> {

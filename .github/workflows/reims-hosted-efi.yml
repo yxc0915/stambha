@@ -1,0 +1,27 @@
+name: Build Reims hosted EFI
+
+on:
+  push:
+    branches: [codex/reims-hosted-efi]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: [self-hosted, Windows, X64, reims-stela-efi]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the hosted UEFI kernel
+        shell: powershell
+        run: .github/scripts/build-hosted-efi.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stambha-hosted-efi
+          path: artifacts/hosted-efi/
+          if-no-files-found: error
+          retention-days: 14

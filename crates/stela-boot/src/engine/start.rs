@@ -4105,7 +4105,8 @@ fn prepare_hosted_reims(
             counter: host::gpu_signals,
         }
     });
-    let (transport, [registers, region, doorbells]) = work
+    // The outer device's wire version, and the apertures, through whichever way it was opened.
+    let (transport, [registers, region, doorbells], outer_version) = work
         .call_owned(DEVICES_START_US, move || {
             let native = services::Services::new(mmio, remappers, acpi, heap, clock, usb4_approved);
             if let Some(expected_region) = direct_region {
@@ -4116,14 +4117,17 @@ fn prepare_hosted_reims(
                     event_signal,
                 )?;
                 let bases = transport.bases()?;
-                Ok((Some(transport), bases))
+                let version = transport.wire_version();
+                Ok((Some(transport), bases, version))
             } else if retain {
                 let transport =
                     reims_hosted::PciTransport::open_with_signal(&native, address, event_signal)?;
                 let bases = transport.bases()?;
-                Ok((Some(transport), bases))
+                let version = transport.wire_version();
+                Ok((Some(transport), bases, version))
             } else {
-                reims_hosted::PciTransport::probe(&native, address).map(|bases| (None, bases))
+                reims_hosted::PciTransport::probe_wire(&native, address)
+                    .map(|(version, bases)| (None, bases, version))
             }
         })
         .unwrap_or_else(|error| output::fatal(format_args!("hosted Reims probe work: {error}")))
@@ -4138,7 +4142,8 @@ fn prepare_hosted_reims(
         ));
     }
     output::arguments(format_args!(
-        "HOST Reims PCI {address}: wire v2 via BAR0={registers:#x} BAR2={region:#x} BAR4={doorbells:#x}\n"
+        "HOST Reims PCI {address}: wire v{outer_version} (guest told v{}) via BAR0={registers:#x} BAR2={region:#x} BAR4={doorbells:#x}\n",
+        stela_contracts::reims_hosted::INNER_VERSION
     ));
     transport
 }

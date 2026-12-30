@@ -12,9 +12,20 @@ use crate::{
     interrupt::{AicInput, Wire},
 };
 
-/// Values from Reims graphics wire version 2 and its C transport header.
+/// Values from the Reims graphics wire and its C transport header.
 const MAGIC: u64 = 1481000786;
-const VERSION: u64 = 2;
+const VERSION_OFFSET: u64 = 4;
+/// Outer host wire versions this relay accepts. Comparing Reims vGPU `3731afd`
+/// (wire v2) against `c3f4008` (wire v3, commit `1b8cf2f69`) shows identical
+/// record sizes, register offsets and message numbers: only `RGFX_VERSION`
+/// changed from `2` to `3`, while the v3 additions (`GUEST_BUNDLE` at 84,
+/// `FEATURES_EXT` at 88, `DRIVER_FEATURES_EXT` at 92, and their messages) sit
+/// at previously unused offsets or behind new feature bits.
+pub const OUTER_VERSIONS: [u64; 2] = [2, 3];
+/// Wire version reported to the inner ARM64 guest on reads of register 4.
+/// Stage A keeps `2` for the existing wire-v2 guest kext and Metal bundle;
+/// Stage B switches this single constant to `3` with the rebuilt guest driver.
+pub const INNER_VERSION: u64 = 3;
 const SURFACE_PAGES: u64 = 1;
 const POOL_FEATURES_HI: u64 = (1 << 25) | (1 << 27);
 const DOORBELL_PAGES_HI: u64 = 1 << (46 - 32);
@@ -204,12 +215,17 @@ pub enum InstallError {
     Mapping(MapError),
 }
 
-/// Check the outer device's protocol before exposing it to the ARM guest.
-pub fn validate_wire(transport: &mut impl Transport) -> Result<(), InstallError> {
+/// Check the outer device's protocol before exposing it to the ARM guest,
+/// returning the outer wire version read from register 4.
+pub fn validate_wire(transport: &mut impl Transport) -> Result<u64, InstallError> {
     let guest_ram_mapped = transport.guest_ram_mapped();
     let mut register =
         |offset| transport.read(Bar::Registers, offset, Width::Word).map_err(InstallError::Transport);
-    if register(0)? != MAGIC || register(4)? != VERSION {
+    if register(0)? != MAGIC {
+        return Err(InstallError::WireVersion);
+    }
+    let version = register(VERSION_OFFSET)?;
+    if !OUTER_VERSIONS.contains(&version) {
         return Err(InstallError::WireVersion);
     }
     let lo = register(8)?;
@@ -220,7 +236,7 @@ pub fn validate_wire(transport: &mut impl Transport) -> Result<(), InstallError>
     if hi & DOORBELL_PAGES_HI == 0 || register(20)? != REGION_BYTES || register(24)? != 0 {
         return Err(InstallError::ControlGeometry);
     }
-    Ok(())
+    Ok(version)
 }
 
 /// Install the three ranges as one bus owner. The outer device must advertise
@@ -472,6 +488,9 @@ impl<T: Transport + 'static> MmioDevice for Device<T> {
 
     fn read(&mut self, offset: u64, width: Width, _: &mut Access<'_>) -> Result<u64, MmioError> {
         let (bar, at) = register(offset, width, Direction::Read)?;
+        if bar == Bar::Registers && at == VERSION_OFFSET {
+            return Ok(INNER_VERSION);
+        }
         if let Some(irq) = &self.irq
             && bar == Bar::Registers
             && at == GUEST_IRQ_TOKEN
@@ -548,19 +567,23 @@ mod tests {
         doorbells: 0x8040_0000,
     };
 
+    type Reads = Rc<RefCell<Vec<(Bar, u64, Width)>>>;
     type Writes = Rc<RefCell<Vec<(Bar, u64, Width, u64)>>>;
 
     struct FakeHost {
+        version: u64,
         surface_pages: bool,
+        reads: Reads,
         writes: Writes,
         generation: Option<Rc<Cell<u32>>>,
     }
 
     impl Transport for FakeHost {
-        fn read(&mut self, bar: Bar, offset: u64, _: Width) -> Result<u64, Refusal> {
+        fn read(&mut self, bar: Bar, offset: u64, width: Width) -> Result<u64, Refusal> {
+            self.reads.borrow_mut().push((bar, offset, width));
             Ok(match (bar, offset) {
                 (Bar::Registers, 0) => MAGIC,
-                (Bar::Registers, 4) => VERSION,
+                (Bar::Registers, 4) => self.version,
                 (Bar::Registers, 8) => u64::from(self.surface_pages),
                 (Bar::Registers, 12) => DOORBELL_PAGES_HI,
                 (Bar::Registers, 20) => REGION_BYTES,
@@ -584,7 +607,9 @@ mod tests {
         let writes = Writes::default();
         let mut bus = Bus::new();
         let host = FakeHost {
+            version: INNER_VERSION,
             surface_pages: false,
+            reads: Reads::default(),
             writes: Rc::clone(&writes),
             generation: None,
         };
@@ -615,10 +640,91 @@ mod tests {
     }
 
     #[test]
+    fn accepts_outer_wire_v3_and_tells_the_guest_the_inner_version() {
+        for outer in OUTER_VERSIONS {
+            let mut host = FakeHost {
+                version: outer,
+                surface_pages: false,
+                reads: Reads::default(),
+                writes: Writes::default(),
+                generation: None,
+            };
+            assert_eq!(validate_wire(&mut host), Ok(outer));
+            let mut bus = Bus::new();
+            install(&mut bus, ADDRESSES, host).unwrap();
+            let mut interrupts = InterruptLatch::new();
+            let mut access = Access::new(0, 0, &mut interrupts);
+            assert_eq!(
+                bus.read(ADDRESSES.registers + VERSION_OFFSET, Width::Word, &mut access),
+                Ok(INNER_VERSION)
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_unsupported_outer_wire_versions_before_mapping_any_aperture() {
+        for unsupported in [0, 1, 4, u32::MAX as u64] {
+            let mut host = FakeHost {
+                version: unsupported,
+                surface_pages: false,
+                reads: Reads::default(),
+                writes: Writes::default(),
+                generation: None,
+            };
+            assert_eq!(validate_wire(&mut host), Err(InstallError::WireVersion));
+            let mut bus = Bus::new();
+            assert_eq!(install(&mut bus, ADDRESSES, host), Err(InstallError::WireVersion));
+            assert_eq!(bus.name_at(ADDRESSES.registers), None);
+            assert_eq!(bus.name_at(ADDRESSES.region), None);
+            assert_eq!(bus.name_at(ADDRESSES.doorbells), None);
+        }
+    }
+
+    #[test]
+    fn answers_version_register_reads_locally_without_reaching_the_transport() {
+        let reads = Reads::default();
+        let writes = Writes::default();
+        let mut bus = Bus::new();
+        let host = FakeHost {
+            version: 3,
+            surface_pages: false,
+            reads: Rc::clone(&reads),
+            writes: Rc::clone(&writes),
+            generation: None,
+        };
+        install(&mut bus, ADDRESSES, host).unwrap();
+        reads.borrow_mut().clear();
+
+        let mut interrupts = InterruptLatch::new();
+        let mut access = Access::new(0, 0, &mut interrupts);
+        assert_eq!(
+            bus.read(ADDRESSES.registers + VERSION_OFFSET, Width::Word, &mut access),
+            Ok(INNER_VERSION)
+        );
+        assert!(matches!(
+            bus.read(ADDRESSES.registers + VERSION_OFFSET, Width::Byte, &mut access),
+            Err(MmioError::Unsupported { .. })
+        ));
+        assert!(reads.borrow().is_empty());
+
+        // Writes to register 4 continue to pass through to the outer read-only register.
+        assert_eq!(
+            bus.write(ADDRESSES.registers + VERSION_OFFSET, Width::Word, 0, &mut access),
+            Ok(())
+        );
+        assert_eq!(
+            &*writes.borrow(),
+            &[(Bar::Registers, VERSION_OFFSET, Width::Word, 0)]
+        );
+    }
+
+    #[test]
     fn refuses_outer_ram_features_and_conflicts_before_mapping_any_aperture() {
         let mut bus = Bus::new();
         let host = |surface_pages| FakeHost {
+            version: INNER_VERSION,
             surface_pages,
+            reads: Reads::default(),
             writes: Writes::default(),
             generation: None,
         };
@@ -639,7 +745,9 @@ mod tests {
         let mut bus = Bus::new();
         let input = AicInput::new(0, 740);
         let host = FakeHost {
+            version: INNER_VERSION,
             surface_pages: false,
+            reads: Reads::default(),
             writes: Writes::default(),
             generation: Some(Rc::clone(&generation)),
         };
@@ -675,7 +783,9 @@ mod tests {
         let mut bus = Bus::new();
         let input = AicInput::new(0, 740);
         let host = FakeHost {
+            version: INNER_VERSION,
             surface_pages: false,
+            reads: Reads::default(),
             writes: Writes::default(),
             generation: Some(Rc::clone(&generation)),
         };
@@ -726,7 +836,7 @@ mod tests {
             fn read(&mut self, bar: Bar, offset: u64, _: Width) -> Result<u64, Refusal> {
                 match (bar, offset) {
                     (Bar::Registers, 0) => Ok(MAGIC),
-                    (Bar::Registers, 4) => Ok(VERSION),
+                    (Bar::Registers, 4) => Ok(INNER_VERSION),
                     (Bar::Registers, 8) => Ok(0),
                     (Bar::Registers, 12) => Ok(DOORBELL_PAGES_HI),
                     (Bar::Registers, 20) => Ok(REGION_BYTES),
