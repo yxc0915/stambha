@@ -15,6 +15,9 @@ workspace = true
 default = ["std"]
 # Fixtures the runtime's restore tests drive the USB session through.
 test-support = []
+virtio-pci-probe = []
+j473-pcie = []
+vma2-pcie = ["virtio-pci-probe"]
 # The emulated Magic Trackpad 2's device model, descriptors and report
 # encoder (usb::trackpad), which take GPL-2.0-only VoodooInput material:
 # stela.efi alone enables it (crates/stela-boot/Cargo.toml), never the
@@ -24,6 +27,8 @@ native-profile = ["stela-contracts/native-profile", "stela-engine/native-profile
 std = ["stela-soc-data/std", "stela-engine/std", "stela-contracts/std", "stela-formats/std", "stela-compiler/std"]
 
 [dependencies]
+# Legacy Kyber-1024, AKS type 10. Standard ML-KEM-1024 is a different type.
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["kyber", "mlkem1024"] }
 stela-soc-data = { path = "../stela-soc-data", default-features = false }
 stela-engine = { path = "../stela-engine", default-features = false }
 stela-contracts = { path = "../stela-contracts", default-features = false }
@@ -40,6 +45,9 @@ zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 p256 = { version = "0.13.2", default-features = false, features = ["arithmetic", "ecdsa"] }
 p384 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa"] }
 hex = { version = "0.4", default-features = false, features = ["alloc"] }
+# ACM's transport encryption: AES-256-GCM with a 16-byte IV, the same
+# pinned release stela-tls takes.
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "zeroize"] }
 
 [dev-dependencies]
 stela-soc-data = { path = "../stela-soc-data", features = ["test-support"] }

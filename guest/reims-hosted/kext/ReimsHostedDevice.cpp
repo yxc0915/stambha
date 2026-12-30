@@ -6,9 +6,10 @@
 
 namespace {
 
-// Reims graphics wire v2 and Stela's hosted IRQ token.
+// Reims graphics wire v2/v3 and Stela's hosted IRQ token.
 constexpr unsigned kMagic = 0x58464752;
-constexpr unsigned kVersion = 2;
+constexpr unsigned kMinVersion = 2;
+constexpr unsigned kMaxVersion = 3;
 constexpr unsigned kRegisterBytes = 2048;
 constexpr unsigned kRegionBytes = 1U << 30;
 constexpr unsigned kDoorbellBytes = 4U << 20;
@@ -96,12 +97,14 @@ ReimsHostedDevice::start(IOService *provider)
 		return false;
 	}
 	registers = reinterpret_cast<volatile unsigned char *>(registerMap->getVirtualAddress());
-	if (read<unsigned>(registers, 0) != kMagic ||
-	    read<unsigned>(registers, 4) != kVersion ||
-	    read<unsigned>(registers, kStatus) != 0) {
+	auto magic = read<unsigned>(registers, 0);
+	auto version = read<unsigned>(registers, 4);
+	auto status = read<unsigned>(registers, kStatus);
+	if (magic != kMagic ||
+	    (version != kMinVersion && version != kMaxVersion) ||
+	    status != 0) {
 		IOLog("ReimsHostedDevice: wire mismatch, magic=%x version=%u status=%u\n",
-		    read<unsigned>(registers, 0), read<unsigned>(registers, 4),
-		    read<unsigned>(registers, kStatus));
+		    magic, version, status);
 		goto fail;
 	}
 
@@ -126,7 +129,7 @@ ReimsHostedDevice::start(IOService *provider)
 		goto fail;
 	}
 	interrupt->enable();
-	setProperty("ReimsWireVersion", kVersion, 32);
+	setProperty("ReimsWireVersion", version, 32);
 	started = true;
 	write<unsigned>(registers, kStatus, 1);
 	write<unsigned>(control, kRingData, kGetDisplays);
